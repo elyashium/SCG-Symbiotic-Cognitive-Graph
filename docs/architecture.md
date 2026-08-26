@@ -1,19 +1,104 @@
 # Architecture
 
-SCG treats an entity as an actor, not a row. A `CognitiveNode` owns its mutable state and a mailbox. `GraphRegistry` stores only mailbox addresses and immutable entity type metadata.
+## System boundary
+
+SCG is a single-process, in-memory fraud/abuse-ring detector. It turns updates to a graph of `User`, `Device`, `Ip`, `Card`, and `Transaction` entities into local, explainable risk decisions.
+
+The central architectural claim is narrow and testable: a topology change should trigger reasoning inside the affected neighbourhood, not a central polling service that scans the entire graph.
 
 ```text
-ingest event → mailbox → CognitiveNode → local gate → scorer → audit entry
-                    │                          │
-                    └──── neighbour events ────┘
+HTTP/batch ingest
+      │
+      ▼
+Graph facade ──► GraphRegistry (mailbox directory only)
+                      │
+                      ▼
+          CognitiveNode actor per entity
+           ├─ exclusive local state
+           ├─ local scoring context
+           ├─ per-node audit log
+           └─ mailbox event handling
+                      │
+        ┌─────────────┴─────────────┐
+        ▼                           ▼
+Inference worker pool          broadcast audit stream
+(dedicated OS threads)             │
+                                   ▼
+                         WebSocket / dashboard
 ```
 
-The core invariant is locality: no actor may inspect peer memory. A neighbour can disclose a bounded summary—such as its confidence, observed fan-in, and hard-evidence distance—through an event. This allows local reasoning without shared mutable graph state.
+## Actor isolation
 
-The audit log is the observability source. The server and dashboard consume its mirrored broadcast events; they do not add a parallel detection path.
+A `CognitiveNode` owns all mutable state for one entity: confidence, edges, neighbour disclosures, hard signals, audit entries, and last activity. The node processes one mailbox message at a time.
 
-## Background processes
+`GraphRegistry` is deliberately not a graph store. It is a shared directory of mailbox addresses and immutable entity-type metadata. It may route a message, but it may not expose one node’s state to another node.
 
-- **Metabolism:** decays stale confidence toward neutral and prunes only nodes that were previously suspicious, preventing a temporary false positive from becoming permanent.
-- **Epistemic reorganizer:** proposes high-similarity implicit edges from structural embeddings. It only sends events to endpoints and excludes confidence from the embedding to avoid feedback loops.
-- **Inference:** when added, model prediction is CPU-bound and runs on a small dedicated OS-thread pool, never on the Tokio executor.
+This prevents two invalid shortcuts:
+
+1. A node reaching through a global lock to inspect or mutate a peer.
+2. A synchronous REST request traversing live node state to answer “is this ring fraudulent?”
+
+Both bypass the hypothesis under test. External code may ask a node for an immutable snapshot through its mailbox; actors never use this ask pattern against peers.
+
+## Event-driven local reasoning
+
+Observed relationships create explicit edges such as `UsedDevice`, `UsedIp`, `UsedCard`, `Initiated`, and `Involved`. A node reacts to events such as:
+
+- `EdgeAdded` and `EdgeRemoved`;
+- `HardSignal`, including a chargeback or analyst report;
+- `NeighborConfidenceChanged`, including bounded context voluntarily disclosed by the neighbour; and
+- `ImplicitEdgeDetected`, proposed by the epistemic reorganizer.
+
+A confidence change may be propagated, but the cascade is bounded by a propagation depth and an epsilon. Each node also has a diagnosis budget so a noisy loop cannot become unbounded model cost. New external evidence renews that budget; it must not permanently blind a long-lived hub.
+
+## Local scoring context
+
+The scorer sees an explicitly bounded `ScoringContext`, not the entire graph. It includes local edge counts, own and disclosed fan-in, nearby confidence, hard signals, implicit links, activity age, and the hop distance to known hard evidence.
+
+The hard-evidence distance is important for precision. Shared infrastructure alone can look like a small ring. A node may receive high confidence from a neighbour without knowing whether that confidence follows a chargeback or a coincidence. Neighbours disclose the nearest hard-evidence hop count; only actual evidence can originate hop `0`. Uncorroborated scores remain below a structural ceiling, while evidence within the configured horizon may support a flag.
+
+## Inference boundary
+
+The initial baseline is a deterministic rule scorer. A future local LLM implementation must implement the same scorer interface and receive the exact same `ScoringContext`.
+
+Inference is CPU-bound and blocking. Model loading happens once per process; requests flow to a small `std::thread` worker pool. The Tokio runtime remains responsible for mailbox concurrency and must not execute model prediction.
+
+Failure is a domain result:
+
+```text
+malformed output / timeout / unavailable model
+                 │
+                 ▼
+      InferenceOutcome::NeedsHumanReview
+                 │
+                 ▼
+  audit event + unchanged belief (no invented score)
+```
+
+No parsing path involving model or external input may panic.
+
+## Audit log and observability
+
+Every local transition appends an audit entry containing:
+
+- the triggering event;
+- the local neighbour context used;
+- whether the local gate opened and why;
+- scorer backend, latency, and result when invoked; and
+- confidence before and after the transition.
+
+The audit log is the source of observability. The server forwards its broadcast mirror to clients rather than maintaining a second event pipeline. A lagging dashboard may drop events and then request a fresh snapshot; it must never apply backpressure to detection.
+
+## Metabolism
+
+Metabolism periodically decays untouched confidence toward neutral using elapsed time, not a fixed amount per tick. It can prune a stale actor only when its confidence is low, it has been idle long enough, and it was previously suspicious. This last condition prevents routine clean entities from being garbage-collected simply because their confidence is already zero.
+
+## Epistemic reorganizer
+
+The reorganizer indexes structural embeddings and proposes high-similarity implicit edges between currently unconnected nodes. Its fingerprint intentionally excludes confidence, preventing a node’s prior score from creating a feedback loop that manufactures supporting edges.
+
+The production direction is an HNSW index. A brute-force implementation behind the same index trait is suitable for correctness tests and small demo datasets. In either case, the reorganizer may only send `ImplicitEdgeDetected` events to endpoints; it never mutates node state directly.
+
+## Explicit non-goals
+
+This build does not implement persistence, distributed coordination, Raft, WAL recovery, Merkle-protected audit logs, compute-token economics, 3D visualization, or autonomous “theory generation.” Those are not shortcuts left unfinished; they are deliberately outside the Track 02 scope.
