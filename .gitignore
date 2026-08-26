@@ -1,0 +1,29 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Node / frontend
+/frontend/node_modules/
+/frontend/dist/
+
+# Local models and embeddings: never commit multi-GB weights.
+/models/*.gguf
+/models/**/*.onnx
+/models/**/*.bin
+/models/**/*.safetensors
+/models/**/*.tokenizer*
+
+# Local configuration and runtime artefacts
+.env
+.env.*
+!.env.example
+/logs/
+/reports/
+*.log
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

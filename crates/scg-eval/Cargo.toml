@@ -1,0 +1,19 @@
+[package]
+name = "scg-eval"
+description = "Synthetic dataset generator and measurement harness. Every number reported about SCG comes from here."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+scg-core = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+rand = { workspace = true }
+# Seeded and reproducible across platforms and rand releases, which the OS RNG
+# and `thread_rng` are not. A reported number has to be re-runnable.
+rand_chacha = { workspace = true }

@@ -1,0 +1,216 @@
+//! The epistemic reorganizer: the graph proposing edges the source data never
+//! contained.
+//!
+//! Nodes report their own structural fingerprint (`PendingEmbedding`) whenever
+//! their topology changes. This process indexes those fingerprints, finds
+//! similar-but-unconnected pairs, and *sends both endpoints an event*. It never
+//! reaches inside a node — same rule as everything else, no exceptions, which is
+//! what keeps "no external orchestrator reading the database" true rather than
+//! aspirational.
+//!
+//! ## Index choice
+//!
+//! `BruteForceIndex` is exact cosine over every indexed vector. At the scale this
+//! system runs at — thousands of nodes, 22-dimensional fingerprints — that is a
+//! few million floating-point operations per sweep, which is cheaper than the
+//! HNSW graph maintenance it would replace, and it has no recall loss to reason
+//! about. The `VectorIndex` trait is the seam where an approximate index goes
+//! when the node count makes it worth it; `scg-inference` has an `hnsw_rs`-backed
+//! implementation behind the `hnsw` feature for exactly that.
+
+use crate::config::EngineConfig;
+use crate::event::{Event, Message};
+use crate::registry::GraphRegistry;
+use crate::types::{cosine_similarity, EntityType, NodeId, PendingEmbedding};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+pub trait VectorIndex: Send + 'static {
+    fn upsert(&mut self, id: &str, entity_type: EntityType, vector: &[f32]);
+    fn remove(&mut self, id: &str);
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Nearest neighbours by cosine similarity, excluding `id` itself.
+    fn search(
+        &self,
+        id: &str,
+        entity_type: EntityType,
+        vector: &[f32],
+        k: usize,
+        same_type_only: bool,
+    ) -> Vec<(NodeId, f32)>;
+}
+
+#[derive(Default)]
+pub struct BruteForceIndex {
+    vectors: HashMap<NodeId, (EntityType, Vec<f32>)>,
+}
+
+impl BruteForceIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl VectorIndex for BruteForceIndex {
+    fn upsert(&mut self, id: &str, entity_type: EntityType, vector: &[f32]) {
+        self.vectors
+            .insert(id.to_string(), (entity_type, vector.to_vec()));
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.vectors.remove(id);
+    }
+
+    fn len(&self) -> usize {
+        self.vectors.len()
+    }
+
+    fn search(
+        &self,
+        id: &str,
+        entity_type: EntityType,
+        vector: &[f32],
+        k: usize,
+        same_type_only: bool,
+    ) -> Vec<(NodeId, f32)> {
+        let mut scored: Vec<(NodeId, f32)> = self
+            .vectors
+            .iter()
+            .filter(|(other_id, (other_type, _))| {
+                other_id.as_str() != id && (!same_type_only || *other_type == entity_type)
+            })
+            .map(|(other_id, (_, other_vec))| {
+                (other_id.clone(), cosine_similarity(vector, other_vec))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(k);
+        scored
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReorganizerStats {
+    pub sweeps: u64,
+    pub fingerprints_indexed: u64,
+    pub pairs_considered: u64,
+    pub edges_proposed: u64,
+}
+
+pub fn spawn_reorganizer(
+    registry: Arc<GraphRegistry>,
+    pending: mpsc::UnboundedReceiver<PendingEmbedding>,
+    cfg: Arc<EngineConfig>,
+) -> JoinHandle<()> {
+    spawn_reorganizer_with(registry, pending, cfg, Box::new(BruteForceIndex::new()))
+}
+
+pub fn spawn_reorganizer_with(
+    registry: Arc<GraphRegistry>,
+    mut pending: mpsc::UnboundedReceiver<PendingEmbedding>,
+    cfg: Arc<EngineConfig>,
+    mut index: Box<dyn VectorIndex>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if !cfg.epistemic.enabled {
+            return;
+        }
+        let mut interval = tokio::time::interval(cfg.epistemic.interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Latest fingerprint per node id within a sweep. A node whose topology
+        // changed five times since the last sweep should be compared once, using
+        // its current shape.
+        let mut batch: HashMap<NodeId, PendingEmbedding> = HashMap::new();
+
+        loop {
+            interval.tick().await;
+
+            batch.clear();
+            let mut closed = false;
+            loop {
+                match pending.try_recv() {
+                    Ok(p) => {
+                        batch.insert(p.node_id.clone(), p);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+
+            for p in batch.values() {
+                index.upsert(&p.node_id, p.entity_type, &p.vector);
+            }
+
+            let mut proposed = 0usize;
+            for p in batch.values() {
+                // A node that was pruned between reporting and this sweep is no
+                // longer addressable; drop it from the index rather than
+                // proposing edges into a dead mailbox.
+                if !registry.contains(&p.node_id) {
+                    index.remove(&p.node_id);
+                    continue;
+                }
+                let neighbors = index.search(
+                    &p.node_id,
+                    p.entity_type,
+                    &p.vector,
+                    cfg.epistemic.k,
+                    cfg.epistemic.same_type_only,
+                );
+                for (neighbor_id, sim) in neighbors {
+                    if sim < cfg.epistemic.similarity_threshold {
+                        // Sorted descending, so nothing further can qualify.
+                        break;
+                    }
+                    let Some(neighbor_type) = registry.entity_type(&neighbor_id) else {
+                        index.remove(&neighbor_id);
+                        continue;
+                    };
+                    // Both endpoints are told. The receiving node decides whether
+                    // to accept (it may already be connected, or at its cap) —
+                    // that decision belongs to the node, not to this loop.
+                    registry.send(
+                        &p.node_id,
+                        Message::Event(Event::ImplicitEdgeDetected {
+                            neighbor: neighbor_id.clone(),
+                            neighbor_type,
+                            similarity: sim,
+                        }),
+                    );
+                    registry.send(
+                        &neighbor_id,
+                        Message::Event(Event::ImplicitEdgeDetected {
+                            neighbor: p.node_id.clone(),
+                            neighbor_type: p.entity_type,
+                            similarity: sim,
+                        }),
+                    );
+                    proposed += 1;
+                }
+            }
+
+            if proposed > 0 {
+                tracing::debug!(
+                    proposed,
+                    indexed = index.len(),
+                    "epistemic sweep proposed implicit edges"
+                );
+            }
+
+            if closed {
+                return;
+            }
+        }
+    })
+}
