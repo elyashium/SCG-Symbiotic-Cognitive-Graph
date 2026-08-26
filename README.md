@@ -6,7 +6,6 @@ SCG is a defense-only prototype for detecting synthetic fraud and abuse rings. I
 
 > Detection improves when a chargeback or risk signal causes affected entities to reason locally through mailbox events, rather than waiting for an external scheduled service to scan the whole graph.
 
-The buildathon deliverable is a working detector with held-out precision/recall, a per-decision audit trail, and a demonstrated safe failure path.
 
 ## What makes SCG different
 
