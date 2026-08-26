@@ -1,7 +1,5 @@
 # SCG — Symbiotic Cognitive Graph
 
-**Razorpay AI Buildathon · Track 02: AI Risk Manager**
-
 > An in-memory actor graph where every user, device, IP, card, and transaction is a live task rather than a row. Fraud reasoning is triggered by local topology change, producing an audit record for every decision.
 
 SCG is a defense-only prototype for detecting synthetic fraud and abuse rings. Its goal is not to make a generic “AI database” claim; it is to test one concrete proposition:
