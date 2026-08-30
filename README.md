@@ -6,6 +6,7 @@ SCG is a defense-only prototype for detecting synthetic fraud and abuse rings. I
 
 > Detection improves when a chargeback or risk signal causes affected entities to reason locally through mailbox events, rather than waiting for an external scheduled service to scan the whole graph.
 
+<img width="1312" height="812" alt="image" src="https://github.com/user-attachments/assets/02c00f58-e825-4b8d-8383-5e21556cfb3e" />
 
 ## What makes SCG different
 
