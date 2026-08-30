@@ -17,7 +17,7 @@ use crate::audit::{AuditEntry, GateRecord, InferenceRecord};
 use crate::config::EngineConfig;
 use crate::event::{Event, Message, ObservabilityEvent};
 use crate::registry::GraphRegistry;
-use crate::scorer::{local_pressure, Scorer};
+use crate::scorer::{local_pressure, normalize_outcome, Scorer};
 use crate::types::*;
 use chrono::Utc;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -417,8 +417,16 @@ impl CognitiveNode {
             };
         let latency = started.elapsed();
 
+        // Every backend's answer passes through here before it can move belief. The
+        // corroboration bound and the non-finite check are engine properties, not
+        // scorer courtesies — a model that returns 0.9 on fan-in alone gets squashed
+        // exactly like the rule engine would be. See `normalize_outcome`.
+        let outcome = normalize_outcome(&ctx, outcome);
+
         match &outcome {
             InferenceOutcome::Scored { fraud_score, .. } => {
+                // Already finite and in range: `normalize_outcome` guarantees it or
+                // returns the review variant instead.
                 let target = clamp01(*fraud_score);
                 let a = self.cfg.belief_blend_alpha.clamp(0.0, 1.0);
                 // Exponential blend rather than assignment. Assigning would make

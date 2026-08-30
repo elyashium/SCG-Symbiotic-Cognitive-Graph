@@ -8,6 +8,10 @@ license.workspace = true
 
 [dependencies]
 scg-core = { workspace = true }
+# The harness must be able to run a model scorer, or "the identical harness" is a
+# claim about two binaries rather than one. Model backends stay behind features
+# here too, so a default build still measures the rule engine.
+scg-inference = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -17,3 +21,10 @@ rand = { workspace = true }
 # Seeded and reproducible across platforms and rand releases, which the OS RNG
 # and `thread_rng` are not. A reported number has to be re-runnable.
 rand_chacha = { workspace = true }
+
+[features]
+default = []
+# Pass-through, so `cargo run -p scg-eval --features llama` reaches the backend
+# without the caller needing to know which crate owns it.
+llama = ["scg-inference/llama"]
+api = ["scg-inference/api"]

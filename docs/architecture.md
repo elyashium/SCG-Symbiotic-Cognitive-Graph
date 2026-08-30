@@ -97,7 +97,7 @@ Metabolism periodically decays untouched confidence toward neutral using elapsed
 
 The reorganizer indexes structural embeddings and proposes high-similarity implicit edges between currently unconnected nodes. Its fingerprint intentionally excludes confidence, preventing a node’s prior score from creating a feedback loop that manufactures supporting edges.
 
-The production direction is an HNSW index. A brute-force implementation behind the same index trait is suitable for correctness tests and small demo datasets. In either case, the reorganizer may only send `ImplicitEdgeDetected` events to endpoints; it never mutates node state directly.
+The index is exact cosine similarity over every stored fingerprint. At 22 dimensions and thousands of nodes that is a few million floating-point operations per sweep, off the critical path of any decision, with no recall loss to account for — so no approximate index is shipped. The `VectorIndex` trait is the seam if node count ever makes that trade worth taking. In either case, the reorganizer may only send `ImplicitEdgeDetected` events to endpoints; it never mutates node state directly.
 
 ## Explicit non-goals
 

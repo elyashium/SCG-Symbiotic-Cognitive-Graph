@@ -54,6 +54,94 @@ pub fn is_corroborated(ctx: &ScoringContext) -> bool {
         .is_some_and(|h| h <= CORROBORATION_HORIZON)
 }
 
+/// Result of applying the corroboration bound to one raw score.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bounded {
+    /// What the backend claimed, clamped into range.
+    pub raw: f32,
+    /// What the engine will actually act on.
+    pub score: f32,
+    pub bounded: bool,
+}
+
+/// Apply [`UNCORROBORATED_CEILING`] to a raw score.
+///
+/// Squashed asymptotically rather than truncated. A hard clamp would tie every
+/// uncorroborated node in the graph at exactly the ceiling, and the ranking below
+/// the flag line is not throwaway: it is what the top-suspects list shows an
+/// analyst and what the eval harness sweeps to choose a threshold. This keeps the
+/// ordering intact while making the bound unreachable rather than merely unlikely.
+///
+/// Not idempotent — squashing twice would distort the ranking — which is why it is
+/// called from exactly one place. See [`normalize_outcome`].
+pub fn bound_uncorroborated(ctx: &ScoringContext, raw: f32) -> Bounded {
+    let raw = clamp01(raw);
+    if is_corroborated(ctx) {
+        return Bounded {
+            raw,
+            score: raw,
+            bounded: false,
+        };
+    }
+    let score = UNCORROBORATED_CEILING * (1.0 - (-raw / 0.5).exp());
+    Bounded {
+        raw,
+        score,
+        bounded: true,
+    }
+}
+
+/// Bring a backend's answer inside the engine's invariants.
+///
+/// This is the single enforcement point for the two properties that must hold
+/// regardless of which [`Scorer`] is installed, and it is called by the node —
+/// not by the scorer — precisely so that a backend cannot opt out of them:
+///
+/// 1. **A non-finite or out-of-range score becomes `NeedsHumanReview`.** The trait
+///    contract already says a backend should return `NeedsHumanReview` rather than
+///    a nonsense number, but the engine does not take that on trust. Left alone, a
+///    `NaN` would not panic — it would do something worse and quieter.
+///    `clamp01(NaN)` is `NaN`, the exponential blend propagates it, and
+///    `f32::max` then *discards* it in favour of the evidence floor, so a
+///    malformed answer would read as "clean" with nothing in the audit log to say
+///    otherwise. That is exactly the silent failure the no-unwrap rule exists to
+///    prevent, arrived at without a single `unwrap`.
+///
+/// 2. **The corroboration bound applies to every backend.** When the bound lived
+///    inside `RuleScorer`, it was a property of one implementation; a model that
+///    returned 0.9 on fan-in alone would have sailed straight past the system's
+///    central precision guarantee. Here it is a property of the engine.
+///
+/// The bounded value replaces the score *in the stored outcome*, not just in the
+/// node's belief, so the audit trail shows the number that was acted on rather
+/// than the number the backend wished for. The raw claim is kept in the signals.
+pub fn normalize_outcome(ctx: &ScoringContext, outcome: InferenceOutcome) -> InferenceOutcome {
+    match outcome {
+        InferenceOutcome::Scored {
+            fraud_score,
+            rationale,
+            mut signals,
+        } => {
+            if !fraud_score.is_finite() {
+                return InferenceOutcome::review(format!(
+                    "backend returned a non-finite score ({fraud_score}); \
+                     rationale was: {rationale}"
+                ));
+            }
+            let b = bound_uncorroborated(ctx, fraud_score);
+            if b.bounded {
+                signals.push(format!("uncorroborated={:.2}->{:.2}", b.raw, b.score));
+            }
+            InferenceOutcome::Scored {
+                fraud_score: b.score,
+                rationale,
+                signals,
+            }
+        }
+        review => review,
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Scorer: Send + Sync + 'static {
     /// Backend name, recorded in every audit entry so a stored decision can be
@@ -230,13 +318,19 @@ pub fn local_pressure(ctx: &ScoringContext, contagion_threshold: f32) -> (f32, S
 ///
 /// One property worth knowing before reading the numbers: **shared
 /// infrastructure alone can never flag a node.** Fan-in and contagion accumulate
-/// freely, but the result is squashed below [`UNCORROBORATED_CEILING`] unless a
-/// hard signal is reachable within [`CORROBORATION_HORIZON`] hops. A device shared
-/// by five family members therefore settles around 0.38 and can never reach 0.45,
-/// however much belief circulates in its neighbourhood. Crossing the line takes a
-/// chargeback or an analyst report somewhere nearby. That is what keeps "shares a
-/// device" from being an accusation, and it holds by construction rather than
-/// because the weights happen to land in the right place.
+/// freely here, and the engine then squashes the result below
+/// [`UNCORROBORATED_CEILING`] unless a hard signal is reachable within
+/// [`CORROBORATION_HORIZON`] hops — see [`normalize_outcome`], which applies that
+/// bound to every backend rather than to this one. A device shared by five family
+/// members therefore settles around 0.38 and can never reach 0.45, however much
+/// belief circulates in its neighbourhood. Crossing the line takes a chargeback or
+/// an analyst report somewhere nearby. That is what keeps "shares a device" from
+/// being an accusation, and it holds by construction rather than because the
+/// weights happen to land in the right place.
+///
+/// The scores returned by [`RuleScorer::evaluate`] are therefore *pre-bound*.
+/// Reading them directly is useful for testing the rules; it is not what the graph
+/// acts on.
 pub struct RuleScorer {
     calls: AtomicU64,
 }
@@ -346,25 +440,12 @@ impl RuleScorer {
 
         let score = clamp01(score);
 
-        // The corroboration bound. Everything above this line is evidence the node
-        // can gather from structure alone, and structure alone is not a conviction
-        // — see `UNCORROBORATED_CEILING` for why this is a bound and not a weight.
-        //
-        // Squashed asymptotically rather than truncated. A hard clamp would tie
-        // every uncorroborated node in the graph at exactly the ceiling, and the
-        // ranking below the flag line is not throwaway: it is what the top-suspects
-        // list shows an analyst and what the eval harness sweeps to choose a
-        // threshold. This keeps the ordering intact while making the bound
-        // unreachable rather than merely unlikely.
-        let (score, signals) = if is_corroborated(ctx) {
-            (score, signals)
-        } else {
-            let bounded = UNCORROBORATED_CEILING * (1.0 - (-score / 0.5).exp());
-            let mut signals = signals;
-            signals.push(format!("uncorroborated={score:.2}->{bounded:.2}"));
-            (bounded, signals)
-        };
-
+        // The corroboration bound is deliberately *not* applied here. Everything
+        // above this line is evidence the node can gather from structure alone, and
+        // structure alone is not a conviction — but that limit is enforced by
+        // `normalize_outcome` on the way out of *any* backend, not by this one. A
+        // guarantee that each scorer has to remember to implement is not a
+        // guarantee. See `UNCORROBORATED_CEILING`.
         let rationale = if signals.is_empty() {
             "no rule fired".to_string()
         } else {

@@ -14,9 +14,16 @@
 //! system runs at — thousands of nodes, 22-dimensional fingerprints — that is a
 //! few million floating-point operations per sweep, which is cheaper than the
 //! HNSW graph maintenance it would replace, and it has no recall loss to reason
-//! about. The `VectorIndex` trait is the seam where an approximate index goes
-//! when the node count makes it worth it; `scg-inference` has an `hnsw_rs`-backed
-//! implementation behind the `hnsw` feature for exactly that.
+//! about.
+//!
+//! No approximate index ships, and that is the honest position rather than a gap.
+//! An ANN structure buys sublinear search at the cost of recall, and nothing here
+//! is search-bound: the sweep is not on the critical path of any decision, and
+//! every accuracy number in the report comes from exact similarity. Adding a
+//! dependency that no measured result depends on would make the system look bigger
+//! without making it better. [`VectorIndex`] is the seam if the node count ever
+//! makes that trade worth taking, and the reorganizer above it does not care which
+//! implementation answers.
 
 use crate::config::EngineConfig;
 use crate::event::{Event, Message};

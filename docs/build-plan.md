@@ -31,7 +31,7 @@ Owner: `crates/scg-inference`
 - Implement the existing scorer boundary with a local quantized model.
 - Load the model once and use a small dedicated OS-thread pool.
 - Parse structured results defensively and route all unusable output to `NeedsHumanReview`.
-- Add embeddings and an HNSW index behind the vector-index trait when scale warrants it.
+- Add embeddings behind the vector-index trait; keep exact similarity until a measured number depends on something faster.
 
 Exit criterion: the exact same eval harness can compare rule and local-model scorers.
 

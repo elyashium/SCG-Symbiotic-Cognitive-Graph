@@ -674,13 +674,43 @@ fn ctx_fixture(entity_type: EntityType) -> ScoringContext {
     }
 }
 
+/// The rules plus the bound the engine applies to them — i.e. the number the graph
+/// actually acts on.
+///
+/// `RuleScorer::evaluate` returns a *pre-bound* structural score, because the
+/// corroboration bound belongs to `normalize_outcome` and therefore to every
+/// backend rather than to this one. Tests about the *guarantee* have to go through
+/// the same call the node makes, or they would be asserting a property of a
+/// function no longer responsible for it.
+fn scored(ctx: &ScoringContext) -> (f32, Vec<String>, String) {
+    let (raw, signals, rationale) = RuleScorer::evaluate(ctx);
+    let out = normalize_outcome(
+        ctx,
+        InferenceOutcome::Scored {
+            fraud_score: raw,
+            rationale,
+            signals,
+        },
+    );
+    match out {
+        InferenceOutcome::Scored {
+            fraud_score,
+            rationale,
+            signals,
+        } => (fraud_score, signals, rationale),
+        InferenceOutcome::NeedsHumanReview { reason } => {
+            panic!("rules produced an unusable score for this fixture: {reason}")
+        }
+    }
+}
+
 #[test]
 fn shared_ip_alone_is_not_evidence() {
     let mut ctx = ctx_fixture(EntityType::Ip);
     ctx.fan_in.users = 40; // café wifi
     ctx.edge_histogram.insert("UsedIp".into(), 40);
     ctx.degree = 40;
-    let (score, _, why) = RuleScorer::evaluate(&ctx);
+    let (score, _, why) = scored(&ctx);
     assert!(
         score < 0.2,
         "a 40-user café IP must not look like a ring ({score:.3}: {why})"
@@ -693,7 +723,7 @@ fn small_shared_device_group_is_suspicious_but_not_conclusive() {
     ctx.fan_in.users = 5;
     ctx.edge_histogram.insert("UsedDevice".into(), 5);
     ctx.degree = 5;
-    let (score, _, why) = RuleScorer::evaluate(&ctx);
+    let (score, _, why) = scored(&ctx);
     assert!(
         score > 0.15,
         "5 users on one device should rank above the noise ({score:.3}: {why})"
@@ -728,7 +758,7 @@ fn the_uncorroborated_bound_holds_against_a_maximal_context() {
     ctx.implicit_links = ctx.suspicious_neighbors.clone();
     assert!(!is_corroborated(&ctx));
 
-    let (score, signals, why) = RuleScorer::evaluate(&ctx);
+    let (score, signals, why) = scored(&ctx);
     assert!(
         score < UNCORROBORATED_CEILING,
         "uncorroborated score reached {score:.3} against a ceiling of \
@@ -755,9 +785,9 @@ fn the_same_context_clears_the_line_once_evidence_is_in_range() {
         fan_in_users: None,
     });
 
-    let (without, _, _) = RuleScorer::evaluate(&ctx);
+    let (without, _, _) = scored(&ctx);
     ctx.hard_evidence_hops = Some(1);
-    let (with, _, _) = RuleScorer::evaluate(&ctx);
+    let (with, _, _) = scored(&ctx);
 
     assert!(without < UNCORROBORATED_CEILING);
     assert!(
@@ -774,7 +804,7 @@ fn evidence_beyond_the_horizon_does_not_corroborate() {
     ctx.degree = 6;
     ctx.hard_evidence_hops = Some(CORROBORATION_HORIZON + 1);
     assert!(!is_corroborated(&ctx));
-    let (score, _, _) = RuleScorer::evaluate(&ctx);
+    let (score, _, _) = scored(&ctx);
     assert!(score < UNCORROBORATED_CEILING);
 }
 
@@ -805,7 +835,7 @@ fn chargeback_plus_shared_device_clears_the_flag_line() {
         via: EdgeType::UsedDevice,
         fan_in_users: Some(5),
     });
-    let (score, signals, why) = RuleScorer::evaluate(&ctx);
+    let (score, signals, why) = scored(&ctx);
     assert!(
         score > 0.5,
         "ring member should clear the line ({score:.3}: {why})"
@@ -830,8 +860,70 @@ fn scores_are_always_in_range() {
             fan_in_users: Some(8),
         });
     }
-    let (score, _, _) = RuleScorer::evaluate(&ctx);
+    let (score, _, _) = scored(&ctx);
     assert!((0.0..=1.0).contains(&score), "score out of range: {score}");
+}
+
+#[test]
+fn a_non_finite_score_from_a_backend_becomes_review_not_zero() {
+    // The failure this guards against is quiet, not loud. `clamp01(NaN)` is NaN,
+    // the blend carries it, and `f32::max` then drops it in favour of the evidence
+    // floor — so without this check a malformed answer reads as "clean" and nothing
+    // in the audit log says otherwise. That is a silent false negative produced
+    // without a single panic, which is exactly the shape of bug the no-unwrap rule
+    // is meant to catch.
+    let mut ctx = ctx_fixture(EntityType::User);
+    ctx.hard_signals = vec!["Chargeback".into()];
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let out = normalize_outcome(
+            &ctx,
+            InferenceOutcome::Scored {
+                fraud_score: bad,
+                rationale: "model said so".into(),
+                signals: vec![],
+            },
+        );
+        assert!(
+            matches!(out, InferenceOutcome::NeedsHumanReview { .. }),
+            "a score of {bad} must escalate, got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_bound_applies_to_any_backend_not_just_the_rules() {
+    // A model returning near-certainty on nothing but shared infrastructure is the
+    // case that makes the bound worth having, and the reason it lives in the engine
+    // rather than in `RuleScorer`.
+    let ctx = ctx_fixture(EntityType::Device);
+    assert!(!is_corroborated(&ctx));
+    let out = normalize_outcome(
+        &ctx,
+        InferenceOutcome::Scored {
+            fraud_score: 0.97,
+            rationale: "six accounts on one device, clearly a ring".into(),
+            signals: vec!["model_confident".into()],
+        },
+    );
+    let score = out.score().expect("still a score, just a bounded one");
+    assert!(
+        score < UNCORROBORATED_CEILING,
+        "a backend cleared the ceiling with no evidence in range: {score:.3}"
+    );
+
+    // ...and the same claim stands once evidence is in range. The bound withholds
+    // conviction; it does not disagree with the model.
+    let mut corroborated = ctx.clone();
+    corroborated.hard_evidence_hops = Some(1);
+    let out = normalize_outcome(
+        &corroborated,
+        InferenceOutcome::Scored {
+            fraud_score: 0.97,
+            rationale: "six accounts on one device, clearly a ring".into(),
+            signals: vec!["model_confident".into()],
+        },
+    );
+    assert_eq!(out.score(), Some(0.97));
 }
 
 #[test]

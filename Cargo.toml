@@ -7,6 +7,7 @@ resolver = "2"
 members = [
     "crates/scg-core",
     "crates/scg-eval",
+    "crates/scg-inference",
 ]
 
 [workspace.package]
@@ -29,7 +30,25 @@ async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 
 scg-core = { path = "crates/scg-core" }
-# scg-inference = { path = "crates/scg-inference" }  # re-enable with the crate
+scg-inference = { path = "crates/scg-inference" }
+
+# Optional backends, both off by default. `llama-cpp-2` builds llama.cpp from
+# source, which needs CMake and a C++ toolchain; `cargo build --workspace` has to
+# succeed on a machine that has neither, or the repo cannot be checked out and
+# built at all. Both are one `--features` flag away.
+#
+# There is deliberately no approximate-nearest-neighbour crate here. The epistemic
+# reorganizer runs an exact cosine scan over 22-dimensional fingerprints, which is
+# the right algorithm at this scale — an ANN index would trade recall for speed the
+# graph does not need, and adding a dependency no measured number depends on is
+# scope, not engineering. `scg_core::epistemic::VectorIndex` is the seam if that
+# ever changes.
+llama-cpp-2 = { version = "0.1", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
 
 # Release profile matters here: the metabolic sweep and the brute-force vector
 # index are hot loops, and debug builds are ~20x slower, which distorts any

@@ -46,8 +46,9 @@ pub use event::{Event, Message, ObservabilityEvent};
 pub use graph::{Engine, Graph};
 pub use registry::{GraphRegistry, QuiesceResult, RegistryStats};
 pub use scorer::{
-    aggregates_users, fan_in_suspicion, is_corroborated, local_pressure, AlwaysReviewScorer,
-    RuleScorer, Scorer, CORROBORATION_HORIZON, UNCORROBORATED_CEILING,
+    aggregates_users, bound_uncorroborated, fan_in_suspicion, is_corroborated, local_pressure,
+    normalize_outcome, AlwaysReviewScorer, Bounded, RuleScorer, Scorer, CORROBORATION_HORIZON,
+    UNCORROBORATED_CEILING,
 };
 pub use types::{
     clamp01, cosine_similarity, structural_embedding, Edge, EdgeType, EntityType, FanIn,
