@@ -168,11 +168,26 @@ impl Engine {
         self.observer.clone()
     }
 
-    /// Stop the background sweeps and ask every node to exit.
-    pub async fn shutdown(mut self) {
-        for t in self.tasks.drain(..) {
+    /// Stop the background sweeps and ask every node to exit, without consuming
+    /// the engine.
+    ///
+    /// Exists for the server's `reset` scenario, where the engine sits behind an
+    /// `Arc` shared with in-flight HTTP handlers and therefore cannot be moved out.
+    /// `JoinHandle::abort` needs only `&self`, so nothing here requires ownership —
+    /// [`Engine::shutdown`] is the owning convenience wrapper, not a different
+    /// operation.
+    ///
+    /// Idempotent: aborting an already-finished task and broadcasting to an empty
+    /// registry are both no-ops.
+    pub async fn stop(&self) {
+        for t in &self.tasks {
             t.abort();
         }
         self.registry.shutdown_all().await;
+    }
+
+    /// Stop the background sweeps and ask every node to exit.
+    pub async fn shutdown(self) {
+        self.stop().await;
     }
 }

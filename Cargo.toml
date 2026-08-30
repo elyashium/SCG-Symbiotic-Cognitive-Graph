@@ -8,12 +8,17 @@ members = [
     "crates/scg-core",
     "crates/scg-eval",
     "crates/scg-inference",
+    "crates/scg-server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+# Raised from 1.75 when the server landed: axum 0.8 requires 1.78, and pinning
+# axum 0.7 to keep a lower floor would mean writing the older `/:id` route syntax
+# against a binding nobody will install fresh in 2026. 1.82 is the nearest release
+# that is comfortably below any current toolchain.
+rust-version = "1.82"
 license = "MIT"
 
 [workspace.dependencies]
@@ -28,6 +33,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
+
+# `ws` is not a convenience here. The dashboard's whole claim is that reasoning
+# happens as topology changes, and a client that polled `/api/graph` on a timer
+# would be demonstrating the opposite architecture in the demo of the thing.
+axum = { version = "0.8", features = ["ws"] }
+# CORS only, for `vite dev` on :5173 talking to the server on :8080. No auth
+# layer, no rate limiting: this binds to localhost and is a demo, and pretending
+# otherwise with a token check nobody verifies would be worse than saying so.
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 
 scg-core = { path = "crates/scg-core" }
 scg-inference = { path = "crates/scg-inference" }

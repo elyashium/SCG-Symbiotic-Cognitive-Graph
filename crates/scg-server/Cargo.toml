@@ -1,0 +1,30 @@
+[package]
+name = "scg-server"
+description = "HTTP + websocket surface over a running graph. Observability and demonstration only; it holds no node state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+scg-core = { workspace = true }
+# The server can run a model scorer for the same reason the eval harness can: a
+# dashboard that could only ever show the rule engine would be demonstrating half
+# the system.
+scg-inference = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[features]
+default = []
+# Same pass-through as scg-eval, so `--features llama` means one thing across the
+# workspace.
+llama = ["scg-inference/llama"]
+api = ["scg-inference/api"]
