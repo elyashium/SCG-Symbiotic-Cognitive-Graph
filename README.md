@@ -15,6 +15,7 @@ and there should not be one until `scg-eval` has produced it. See
 [implementation status](docs/implementation-status.md) for what that means in practice, and
 which two files the default build does not even typecheck.
 
+<img width="1312" height="812" alt="image" src="https://github.com/user-attachments/assets/02c00f58-e825-4b8d-8383-5e21556cfb3e" />
 
 ## What makes SCG different
 
