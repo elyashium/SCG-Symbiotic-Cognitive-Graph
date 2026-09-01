@@ -1,0 +1,15 @@
+{
+  "links": [
+    { "from": "u-r1-0", "from_type": "User", "to": "dev-r1",  "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-r1-0", "from_type": "User", "to": "card-r1", "to_type": "Card",   "kind": "UsedCard"   },
+    { "from": "u-r1-1", "from_type": "User", "to": "dev-r1",  "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-r1-1", "from_type": "User", "to": "card-r1", "to_type": "Card",   "kind": "UsedCard"   },
+    { "from": "u-r1-2", "from_type": "User", "to": "dev-r1",  "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-r1-2", "from_type": "User", "to": "card-r1", "to_type": "Card",   "kind": "UsedCard"   },
+    { "from": "u-r1-3", "from_type": "User", "to": "dev-r1",  "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-r1-3", "from_type": "User", "to": "card-r1", "to_type": "Card",   "kind": "UsedCard"   }
+  ],
+  "signals": [
+    { "node": "u-r1-0", "kind": "Chargeback" }
+  ]
+}

@@ -59,7 +59,7 @@ The hard-evidence distance is important for precision. Shared infrastructure alo
 
 ## Inference boundary
 
-The initial baseline is a deterministic rule scorer. A future local LLM implementation must implement the same scorer interface and receive the exact same `ScoringContext`.
+The baseline is a deterministic rule scorer. The local LLM scorer in `scg-inference` implements the same interface and receives the exact same `ScoringContext`, and the prompt deliberately withholds the rule engine's weights and thresholds — a prompt that restated them would report instruction-following as detection.
 
 Inference is CPU-bound and blocking. Model loading happens once per process; requests flow to a small `std::thread` worker pool. The Tokio runtime remains responsible for mailbox concurrency and must not execute model prediction.
 

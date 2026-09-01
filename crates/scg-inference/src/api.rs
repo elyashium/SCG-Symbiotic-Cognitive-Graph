@@ -56,11 +56,22 @@ impl ApiConfig {
         ApiConfig {
             base_url,
             model: std::env::var(MODEL_ENV).unwrap_or_else(|_| "local-model".to_string()),
-            api_key: std::env::var(KEY_ENV).ok().filter(|k| !k.trim().is_empty()),
+            api_key: usable_key(std::env::var(KEY_ENV).ok()),
             timeout: Duration::from_secs(30),
             temperature: 0.0,
         }
     }
+}
+
+/// A credential that is present but blank counts as absent.
+///
+/// An exported-but-empty `SCG_API_KEY` is the shape a half-finished shell profile
+/// leaves behind, and sending `Authorization: Bearer ` earns a 401 that reads like a
+/// wrong key rather than a missing one. Split out of `new` so the rule is testable
+/// without mutating the process environment — racy under a parallel test runner, and
+/// `unsafe` from Rust 2024 on.
+fn usable_key(raw: Option<String>) -> Option<String> {
+    raw.filter(|k| !k.trim().is_empty())
 }
 
 pub struct ApiRuntime {
@@ -175,5 +186,71 @@ impl ModelRuntime for ApiRuntime {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Built by hand rather than via `ApiConfig::new`, which reads the environment —
+    /// a test that passes or fails depending on whether `SCG_API_MODEL` happens to be
+    /// exported is not a test.
+    fn cfg(base_url: &str) -> ApiConfig {
+        ApiConfig {
+            base_url: base_url.to_string(),
+            model: "qwen2.5-3b-instruct".to_string(),
+            api_key: Some("sk-do-not-log-me".to_string()),
+            timeout: Duration::from_secs(5),
+            temperature: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_audit_name_carries_the_model_and_never_the_credential() {
+        // `name()` is written into every audit entry this backend produces. A leaked
+        // key there is worse than no audit trail, and it would be discovered by
+        // whoever read the log rather than by whoever wrote it.
+        let rt = ApiRuntime::new(&cfg("https://api.example.com/v1")).expect("client");
+        let name = rt.name();
+        assert_eq!(name, "api:api.example.com/qwen2.5-3b-instruct");
+        assert!(!name.contains("sk-"), "{name}");
+    }
+
+    #[test]
+    fn a_path_or_query_in_the_base_url_is_reduced_to_the_host() {
+        let rt = ApiRuntime::new(&cfg("http://127.0.0.1:8080/v1?tenant=abc")).expect("client");
+        assert_eq!(rt.name(), "api:127.0.0.1:8080/qwen2.5-3b-instruct");
+    }
+
+    #[test]
+    fn a_missing_base_url_is_refused_at_construction() {
+        // Before any node has been handed an answer, so the caller can pick a
+        // different scorer instead of accumulating one review per node.
+        match ApiRuntime::new(&cfg("")) {
+            Err(RuntimeError::Unavailable(why)) => assert!(why.contains("base url"), "{why}"),
+            other => panic!("expected Unavailable: {:?}", other.map(|r| r.name())),
+        }
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_produce_a_double_slashed_endpoint() {
+        // `{base}/chat/completions` against a base ending in `/` yields `//chat`,
+        // which some gateways route and others 404 — a backend error that looks like
+        // a model problem.
+        let c = ApiConfig::new("http://127.0.0.1:8080/v1/");
+        assert_eq!(c.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(c.temperature, 0.0, "sampling must stay deterministic by default");
+    }
+
+    #[test]
+    fn a_blank_credential_is_treated_as_absent_rather_than_sent_empty() {
+        assert_eq!(usable_key(None), None);
+        assert_eq!(usable_key(Some(String::new())), None);
+        assert_eq!(usable_key(Some("   \t ".to_string())), None);
+        assert_eq!(
+            usable_key(Some("sk-real".to_string())),
+            Some("sk-real".to_string())
+        );
     }
 }

@@ -118,6 +118,122 @@ async fn connect_fails_when_an_endpoint_does_not_exist() {
 }
 
 // ---------------------------------------------------------------------------
+// Exit accounting
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shutdown_accounts_for_the_messages_it_abandons() {
+    // Deliberately does *not* settle first. `shutdown_all` broadcasts `Shutdown` to
+    // every node simultaneously, so a node in the middle of a cascade has ordinary
+    // events sitting in its mailbox *behind* that shutdown, and it will never handle
+    // them.
+    //
+    // `send` increments the in-flight counter before the message enters the channel
+    // and only `message_handled` decrements it — the ordering that makes `quiesce`
+    // sound, because the count cannot bottom out mid-cascade. The cost is that
+    // dropping a receiver with messages still queued strands their increments
+    // permanently: `in_flight` keeps a floor above zero, `quiesce` never observes the
+    // zero it requires, and `scg-eval` fails a run that was fine. Since the harness
+    // resets the graph between the tuning and held-out phases, a leak here lands
+    // immediately before the measurement.
+    let engine = Engine::start(test_cfg(), Arc::new(RuleScorer::new()));
+    build_ring(&engine, 8).await;
+    engine
+        .graph
+        .hard_signal("txn-1", HardSignalKind::Chargeback);
+
+    engine.registry.shutdown_all().await;
+
+    assert_eq!(engine.registry.len(), 0, "every node should have exited");
+    assert_eq!(
+        engine.registry.in_flight(),
+        0,
+        "messages queued behind the shutdown were dropped without being accounted \
+         for, so the in-flight counter can never return to zero again"
+    );
+}
+
+#[tokio::test]
+async fn a_settled_graph_can_still_be_measured_after_a_reset() {
+    // The sequence `scg-eval` actually performs: measure one split, reset, measure
+    // the next. The second `quiesce` has to be able to settle, which it cannot if the
+    // first teardown left a residue on a counter shared by the whole registry.
+    let engine = Engine::start(test_cfg(), Arc::new(RuleScorer::new()));
+    build_ring(&engine, 6).await;
+    engine
+        .graph
+        .hard_signal("txn-1", HardSignalKind::Chargeback);
+    engine.registry.shutdown_all().await;
+
+    build_ring(&engine, 6).await; // `settle` inside would fail on a stranded count
+    let s = engine.registry.stats();
+    assert_eq!(s.in_flight, 0);
+    assert_eq!(s.live_nodes, 8, "6 users + device + transaction, second pass");
+    assert_eq!(
+        s.pruned, 0,
+        "shutdown is not a prune and must not be counted as one"
+    );
+}
+
+#[tokio::test]
+async fn a_prune_mid_cascade_still_leaves_the_graph_settleable() {
+    // The other exit path, and the one that matters during a measurement rather than
+    // after it. `--metabolism-stress` runs a 200ms tick against a split that takes far
+    // longer, so nodes are collected *while* evidence is still propagating. A departing
+    // node sends `EdgeRemoved` to each neighbour, so prunes generate traffic that can
+    // queue behind another node's prune tick — and any message stranded that way puts a
+    // permanent floor under `in_flight`, which turns into `settled: false` and a
+    // non-zero exit from a run that detected everything correctly.
+    let cfg = EngineConfig {
+        metabolism: MetabolismConfig {
+            enabled: true,
+            tick: Duration::from_millis(20),
+            half_life: Duration::from_millis(30),
+            grace: Duration::from_millis(0),
+            prune_floor: 0.05,
+            prune_idle: Duration::from_millis(40),
+            prune_requires_peak: 0.5,
+        },
+        epistemic: EpistemicConfig {
+            enabled: false,
+            ..EpistemicConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::start(cfg, Arc::new(RuleScorer::new()));
+    build_ring(&engine, 10).await;
+    engine
+        .graph
+        .hard_signal("txn-1", HardSignalKind::Chargeback);
+
+    // Long enough for belief to spike, decay under the floor, and be collected.
+    for _ in 0..80 {
+        if engine.registry.stats().pruned > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pruned = engine.registry.stats().pruned;
+    assert!(
+        pruned > 0,
+        "metabolism never collected anything, so this test proved nothing — the \
+         decay settings no longer reach the prune floor within the wait"
+    );
+
+    // The assertion: the graph can still be brought to a standstill afterwards.
+    let r = engine
+        .registry
+        .quiesce(Duration::from_millis(5), 6, Duration::from_secs(10))
+        .await;
+    assert!(
+        r.settled,
+        "after {pruned} prune(s) the graph cannot settle: {} messages permanently \
+         in flight. Departing nodes dropped queued mail without accounting for it.",
+        r.residual_in_flight
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Contagion
 // ---------------------------------------------------------------------------
 

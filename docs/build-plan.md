@@ -9,6 +9,7 @@ Owner: `crates/scg-core`
 - Define `CognitiveNode`, `GraphRegistry`, edge/event protocol, and node snapshots.
 - Keep all node state private to the actor that owns it.
 - Start with deterministic rules, confidence propagation, audit logging, and bounded cascades.
+- Put the structural fingerprint and its index behind a `VectorIndex` trait, and keep exact cosine similarity until a measured number depends on something faster. The fingerprint must exclude confidence, or similarity becomes the graph agreeing with itself.
 - Test edge delivery, propagation, quiescence, duplicate-edge handling, metabolism, pruning, review routing, and reorganizer event behaviour.
 
 Exit criterion: fast, deterministic core tests pass without model loading, network I/O, or disk persistence.
@@ -31,7 +32,6 @@ Owner: `crates/scg-inference`
 - Implement the existing scorer boundary with a local quantized model.
 - Load the model once and use a small dedicated OS-thread pool.
 - Parse structured results defensively and route all unusable output to `NeedsHumanReview`.
-- Add embeddings behind the vector-index trait; keep exact similarity until a measured number depends on something faster.
 
 Exit criterion: the exact same eval harness can compare rule and local-model scorers.
 
@@ -68,7 +68,7 @@ Exit criterion: a live scripted ingest visibly changes the graph and exposes an 
 ```text
 crates/scg-core       pure engine logic; no HTTP, model, or frontend dependencies
 crates/scg-eval       dataset and metric harness
-crates/scg-inference  model and embedding workers
+crates/scg-inference  model worker pool, prompt construction, output parsing
 crates/scg-server     API and audit-stream bridge
 frontend              presentation only
 models                ignored local weights

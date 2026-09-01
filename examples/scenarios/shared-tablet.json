@@ -1,0 +1,13 @@
+{
+  "links": [
+    { "from": "u-family-0", "from_type": "User", "to": "dev-family-tablet", "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-family-0", "from_type": "User", "to": "card-family-0",     "to_type": "Card",   "kind": "UsedCard"   },
+    { "from": "u-family-1", "from_type": "User", "to": "dev-family-tablet", "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-family-1", "from_type": "User", "to": "card-family-1",     "to_type": "Card",   "kind": "UsedCard"   },
+    { "from": "u-family-2", "from_type": "User", "to": "dev-family-tablet", "to_type": "Device", "kind": "UsedDevice" },
+    { "from": "u-family-2", "from_type": "User", "to": "card-family-2",     "to_type": "Card",   "kind": "UsedCard"   }
+  ],
+  "signals": [
+    { "node": "u-family-1", "kind": "Chargeback" }
+  ]
+}

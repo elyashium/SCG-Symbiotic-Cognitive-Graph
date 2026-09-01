@@ -102,11 +102,22 @@ impl GraphRegistry {
         self.spawned.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Give up a node's address. Purely a removal — it does **not** count a prune.
+    ///
+    /// Three different things deregister: a metabolic prune, a broadcast shutdown,
+    /// and a node whose senders have all gone away. Counting all three as prunes
+    /// made `stats().pruned` equal to the number of nodes ever torn down, so a
+    /// report line reading `pruned 4213` described a graph reset rather than
+    /// anything metabolism did. [`note_pruned`](Self::note_pruned) is the prune
+    /// counter, and only the prune path calls it.
     pub(crate) fn deregister(&self, id: &str) {
         let mut g = write_guard!(self.mailboxes);
-        if g.remove(id).is_some() {
-            self.pruned.fetch_add(1, Ordering::Relaxed);
-        }
+        g.remove(id);
+    }
+
+    /// Record that metabolism collected a node. Called only from the prune path.
+    pub(crate) fn note_pruned(&self) {
+        self.pruned.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Deliver a message. Returns false if the node does not exist (or has
@@ -333,7 +344,9 @@ impl GraphRegistry {
     /// reset.
     pub async fn shutdown_all(&self) {
         self.broadcast_to_all(|| Message::Shutdown);
-        // Nodes decrement in-flight as they drain, then deregister themselves.
+        // Nodes deregister themselves, then drain and account for whatever was
+        // queued behind the shutdown (`CognitiveNode::abandon_queued`), so
+        // `in_flight` returns to zero rather than keeping a floor.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !self.is_empty() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;

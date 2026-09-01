@@ -1,7 +1,16 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
+
+# `Cargo.lock` is deliberately NOT ignored. This workspace ships binaries, and its
+# deliverable is a measured number: precision and recall from `scg-eval` at a
+# recorded seed. The seed pins the graph, but only the lockfile pins the code that
+# generated it. Without it, someone cloning this repo resolves whatever minor
+# versions exist that day — and `llama-cpp-2` is a pre-1.0 crate that has made
+# breaking changes inside `0.1.x`, so a `--features llama` build that works here
+# could fail for them for reasons neither of us can see. A loose version range plus
+# a committed lock is honest about both what was required and what actually ran; a
+# tightened patch pin written from memory would only look like provenance.
 
 # Node / frontend
 /frontend/node_modules/

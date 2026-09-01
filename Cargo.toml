@@ -1,9 +1,5 @@
 [workspace]
 resolver = "2"
-# Members are added as each crate lands, so `cargo test -p scg-core` works from
-# the first commit onward. Listing a member whose directory does not exist yet
-# makes Cargo refuse to load the workspace at all, which would take the fast
-# feedback loop away exactly when it is most useful.
 members = [
     "crates/scg-core",
     "crates/scg-eval",

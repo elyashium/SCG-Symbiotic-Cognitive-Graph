@@ -17,8 +17,22 @@
 //! `InferenceOutcome::NeedsHumanReview` carrying a reason an operator can act on
 //! ([`parse`]) — never a panic, never a silent `0.0`, and never a quiet fallback to
 //! the rule engine, which would make the model column of the eval report secretly
-//! part rules. There is no `unwrap`, `expect`, or range-indexing anywhere in this
-//! crate, and that is meant to be verifiable with `grep`.
+//! part rules.
+//!
+//! That last claim is meant to be checked rather than trusted, so here is the check
+//! and its expected result:
+//!
+//! ```text
+//! grep -rnE '\.unwrap\(|\.expect\(|panic!' crates/scg-inference/src
+//! ```
+//!
+//! Every hit is inside a `#[cfg(test)]` module — assertions in tests are supposed to
+//! panic, that is what a failing test is. Exactly one hit is not a test: an
+//! `unwrap_or_else` in [`api`] supplying a default model name when `SCG_API_MODEL` is
+//! unset, which is the infallible combinator and cannot panic. Non-test code in this
+//! crate contains no `unwrap`, no `expect`, no `panic!`, and no range-indexing of a
+//! slice or string. If that grep ever shows a hit outside a test module, the guarantee
+//! above has been broken.
 //!
 //! **The comparison stays honest.** The prompt ([`prompt`]) gives the model the
 //! neighbourhood and the domain, and deliberately withholds the rule engine's

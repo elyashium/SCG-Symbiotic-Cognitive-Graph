@@ -339,6 +339,25 @@ pub fn node_metrics(
 /// a graph detector look good and an analyst's queue look terrible.
 pub const MATCH_JACCARD: f64 = 0.5;
 
+/// Non-transaction nodes a detected component needs before it is reported *or*
+/// matched.
+///
+/// One flagged node is not a detected ring. The whole reason ring-level metrics
+/// exist is that node-level recall cannot tell "flagged one member of every ring"
+/// from "recovered whole rings", so crediting a single node as a recovered ring
+/// would reintroduce exactly the blindness this section was added to remove.
+///
+/// Applied at all three sites — matching, the component count, and the false-alarm
+/// list — because `component_precision` divides matches by reported components, and
+/// drawing those from different populations lets it exceed 1.0. Today that is
+/// unreachable for an arithmetic reason rather than a structural one: the smallest
+/// core the generator plants is 3 nodes (a size-3 `NoSharedInfra` ring), so one
+/// flagged node scores `1/3` and cannot clear [`MATCH_JACCARD`]. That is a
+/// coincidence between three constants that are free to move independently — add a
+/// two-user ring kind, which is a real fraud pattern, and a single flagged node
+/// becomes a detected ring while the denominator still ignores it.
+const MIN_COMPONENT: usize = 2;
+
 pub fn ring_metrics(cohorts: &[Cohort], outcome: &RunOutcome, threshold: f32) -> RingMetrics {
     let rings = all_rings(cohorts);
     let innocents = all_innocents(cohorts);
@@ -392,7 +411,8 @@ pub fn ring_metrics(cohorts: &[Cohort], outcome: &RunOutcome, threshold: f32) ->
     let mut comp_taken = vec![false; cores.len()];
     let mut matched_comp_for_ring: Vec<Option<usize>> = vec![None; rings.len()];
     for &(j, ri, ci) in &pairs {
-        if j < MATCH_JACCARD || ring_taken[ri] || comp_taken[ci] {
+        if j < MATCH_JACCARD || cores[ci].len() < MIN_COMPONENT || ring_taken[ri] || comp_taken[ci]
+        {
             continue;
         }
         ring_taken[ri] = true;
@@ -469,7 +489,7 @@ pub fn ring_metrics(cohorts: &[Cohort], outcome: &RunOutcome, threshold: f32) ->
     // arbitrary group of strangers" are different bugs with different fixes.
     let mut false_alarms = Vec::new();
     for (ci, comp) in cores.iter().enumerate() {
-        if comp_taken[ci] || comp.len() < 2 {
+        if comp_taken[ci] || comp.len() < MIN_COMPONENT {
             continue;
         }
         let mut kinds: BTreeSet<String> = BTreeSet::new();
@@ -510,7 +530,7 @@ pub fn ring_metrics(cohorts: &[Cohort], outcome: &RunOutcome, threshold: f32) ->
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let reportable_components = cores.iter().filter(|c| c.len() >= 2).count();
+    let reportable_components = cores.iter().filter(|c| c.len() >= MIN_COMPONENT).count();
 
     RingMetrics {
         threshold,
@@ -651,5 +671,354 @@ pub fn split_shape(cohorts: &[Cohort]) -> SplitShape {
             .filter(|g| g.has_hard_evidence)
             .count(),
         innocent_users: innocents.iter().map(|g| g.users.len()).sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! These tests exist because this module is where the honest-metrics
+    //! constraint is mechanically enforced, and a metric that overstates
+    //! detection is the one bug here that a reader cannot catch by inspection.
+    //! So they are weighted toward the directions that *flatter* the detector:
+    //! a lone flagged node counting as a recovered ring, one sprawling component
+    //! being credited with every ring it touches, a rate printing `0.0` where it
+    //! is undefined, a threshold chosen below the corroboration ceiling.
+    //!
+    //! Nothing here runs the engine. These are assertions about the scoring
+    //! arithmetic given snapshots, which is the part that can be wrong silently;
+    //! `harness.rs` is what produces real snapshots and it needs a runtime.
+
+    use super::*;
+    use crate::harness::PhaseTiming;
+    use scg_core::{Edge, EdgeType, FanIn, QuiesceResult, RegistryStats};
+    use std::time::Duration;
+
+    fn snap(id: &str, entity_type: EntityType, confidence: f32) -> NodeSnapshot {
+        NodeSnapshot {
+            id: id.to_string(),
+            entity_type,
+            confidence,
+            peak_confidence: confidence,
+            needs_review: false,
+            review_reason: None,
+            degree: 0,
+            edges: Vec::new(),
+            fan_in: FanIn {
+                users: 0,
+                devices: 0,
+                ips: 0,
+                cards: 0,
+                transactions: 0,
+            },
+            neighbor_beliefs: BTreeMap::new(),
+            hard_signals: Vec::new(),
+            diagnoses: 0,
+            hit_diagnosis_cap: false,
+            local_pressure: 0.0,
+            idle_secs: 0.0,
+            age_secs: 0.0,
+            audit: Vec::new(),
+            audit_dropped: 0,
+        }
+    }
+
+    fn user(id: &str, confidence: f32) -> NodeSnapshot {
+        snap(id, EntityType::User, confidence)
+    }
+
+    /// Adds the edge to `from` only. One-sided on purpose: both endpoints
+    /// normally hold their own copy, and `flagged_components` is documented to
+    /// join the component from either side alone.
+    fn link(from: &mut NodeSnapshot, to: &str) {
+        from.edges.push(Edge::explicit(
+            to.to_string(),
+            EntityType::User,
+            EdgeType::UsedDevice,
+            0.5,
+        ));
+        from.degree = from.edges.len();
+    }
+
+    /// Links the nodes into a single connected component, in order.
+    fn chain(mut nodes: Vec<NodeSnapshot>) -> Vec<NodeSnapshot> {
+        for i in 1..nodes.len() {
+            let prev = nodes[i - 1].id.clone();
+            link(&mut nodes[i], &prev);
+        }
+        nodes
+    }
+
+    fn outcome(snapshots: Vec<NodeSnapshot>) -> RunOutcome {
+        let timing = PhaseTiming {
+            submit: Duration::from_millis(1),
+            quiesce: QuiesceResult {
+                settled: true,
+                elapsed: Duration::from_millis(1),
+                peak_in_flight: 0,
+                residual_in_flight: 0,
+            },
+            diagnoses: 0,
+            messages: 0,
+        };
+        RunOutcome {
+            snapshots,
+            stats: RegistryStats {
+                live_nodes: 0,
+                spawned: 0,
+                pruned: 0,
+                messages_sent: 0,
+                undeliverable: 0,
+                diagnoses: 0,
+                needs_review: 0,
+                implicit_edges: 0,
+                in_flight: 0,
+            },
+            structure: timing,
+            evidence: timing,
+            links_applied: 0,
+            links_rejected: 0,
+            signals_applied: 0,
+            signals_undeliverable: 0,
+        }
+    }
+
+    /// A ring with no shared infrastructure, so `core()` is exactly `users` and
+    /// the core size in each test is visible in the call.
+    fn ring(id: &str, kind: RingKind, users: &[&str]) -> Ring {
+        Ring {
+            id: id.to_string(),
+            kind,
+            users: users.iter().map(|u| u.to_string()).collect(),
+            shared_infra: Vec::new(),
+            members: users.iter().map(|u| u.to_string()).collect(),
+            has_hard_evidence: true,
+        }
+    }
+
+    fn cohort(rings: Vec<Ring>, clean: &[&str]) -> Vec<Cohort> {
+        let mut labels: BTreeMap<NodeId, bool> = BTreeMap::new();
+        for r in &rings {
+            for m in &r.members {
+                labels.insert(m.clone(), true);
+            }
+        }
+        for c in clean {
+            labels.insert(c.to_string(), false);
+        }
+        vec![Cohort {
+            index: 0,
+            records: Vec::new(),
+            rings,
+            innocents: Vec::new(),
+            labels,
+        }]
+    }
+
+    #[test]
+    fn a_lone_flagged_node_is_not_a_recovered_ring() {
+        // A two-user ring, so one flagged member scores 1/2 — exactly at
+        // MATCH_JACCARD. The generator's smallest core is 3 nodes, which is what
+        // makes this unreachable in a real run rather than impossible; the
+        // MIN_COMPONENT guard is what keeps it unreachable if a two-user ring
+        // kind is ever added.
+        let cohorts = cohort(vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])], &[]);
+        let m = ring_metrics(&cohorts, &outcome(vec![user("u1", 0.9), user("u2", 0.1)]), 0.55);
+
+        assert_eq!(m.matched, 0, "one node out of two is not the ring");
+        assert_eq!(m.detected_components, 0);
+        assert_eq!(m.component_precision, None);
+        // The partial overlap is still reported. "Found half of it" and "found
+        // nothing" are different failures, which is why the guard is on the
+        // match rather than on the component list.
+        assert_eq!(m.rings[0].best_jaccard, 0.5);
+        assert_eq!(m.rings[0].members_flagged, 1);
+    }
+
+    #[test]
+    fn component_precision_cannot_exceed_one() {
+        // The three-user ring is recovered whole. The two-user ring has a single
+        // member flagged, which without MIN_COMPONENT matches at 0.5 while being
+        // absent from the denominator: 2 matches over 1 reportable component, so
+        // a precision of 2.0 printed in the report.
+        let cohorts = cohort(
+            vec![
+                ring("r1", RingKind::SharedDevice, &["u1", "u2"]),
+                ring("r2", RingKind::SharedDevice, &["v1", "v2", "v3"]),
+            ],
+            &[],
+        );
+        let mut snaps = chain(vec![user("v1", 0.9), user("v2", 0.9), user("v3", 0.9)]);
+        snaps.push(user("u1", 0.9));
+        snaps.push(user("u2", 0.1));
+        let m = ring_metrics(&cohorts, &outcome(snaps), 0.55);
+
+        assert_eq!(m.detected_components, 1);
+        assert_eq!(m.matched, 1);
+        assert_eq!(m.component_precision, Some(1.0));
+    }
+
+    #[test]
+    fn a_sprawling_component_cannot_be_credited_with_every_ring_it_touches() {
+        // One cascade that swallowed both rings. Greedy one-to-one assignment
+        // credits it with one of them: without exclusivity, a detector that
+        // flags everything scores perfect ring recall.
+        let cohorts = cohort(
+            vec![
+                ring("r1", RingKind::SharedDevice, &["a1", "a2", "a3"]),
+                ring("r2", RingKind::SharedDevice, &["b1", "b2", "b3"]),
+            ],
+            &[],
+        );
+        let snaps = chain(vec![
+            user("a1", 0.9),
+            user("a2", 0.9),
+            user("a3", 0.9),
+            user("b1", 0.9),
+            user("b2", 0.9),
+            user("b3", 0.9),
+        ]);
+        let m = ring_metrics(&cohorts, &outcome(snaps), 0.55);
+
+        assert_eq!(m.detected_components, 1, "the chain is one component");
+        assert_eq!(m.matched, 1, "one component cannot recover two rings");
+        assert_eq!(m.recall_all, Some(0.5));
+    }
+
+    #[test]
+    fn transactions_are_dropped_from_ring_matching_on_both_sides() {
+        // A transaction is an event, not an actor. Leaving payment nodes in the
+        // component would depress overlap for reasons unrelated to whether the
+        // ring was found — here 2/3 instead of 1.0, turning a clean hit into a
+        // miss.
+        let cohorts = cohort(vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])], &["t1"]);
+        let mut tx = snap("t1", EntityType::Transaction, 0.9);
+        link(&mut tx, "u1");
+        let mut u2 = user("u2", 0.9);
+        link(&mut u2, "u1");
+        let m = ring_metrics(&cohorts, &outcome(vec![user("u1", 0.9), u2, tx]), 0.55);
+
+        assert_eq!(m.rings[0].best_jaccard, 1.0);
+        assert_eq!(m.matched, 1);
+        assert_eq!(m.detected_components, 1);
+        assert_eq!(m.component_precision, Some(1.0));
+    }
+
+    #[test]
+    fn an_undefined_rate_is_none_rather_than_zero() {
+        // Printing 0.0 for "flagged nothing" reads as "was wrong about
+        // everything", which is a different and much worse claim than "declined
+        // to guess".
+        let empty = Counts::default();
+        assert_eq!(empty.precision(), None);
+        assert_eq!(empty.recall(), None);
+        assert_eq!(empty.f1(), None);
+
+        let flagged_nothing = Counts {
+            tp: 0,
+            fp: 0,
+            fn_: 5,
+            tn: 0,
+        };
+        assert_eq!(flagged_nothing.precision(), None, "nothing was flagged");
+        assert_eq!(flagged_nothing.recall(), Some(0.0));
+
+        let nothing_to_find = Counts {
+            tp: 0,
+            fp: 3,
+            fn_: 0,
+            tn: 0,
+        };
+        assert_eq!(nothing_to_find.precision(), Some(0.0));
+        assert_eq!(nothing_to_find.recall(), None, "there was nothing to find");
+    }
+
+    #[test]
+    fn a_threshold_at_or_below_the_corroboration_ceiling_is_refused() {
+        // Below the ceiling the bound stops being a bound: a node with no hard
+        // evidence in range becomes flaggable, so any precision figure measured
+        // there was measured with the safety property switched off.
+        assert!(validate_threshold(UNCORROBORATED_CEILING).is_err());
+        assert!(validate_threshold(UNCORROBORATED_CEILING - 0.01).is_err());
+        assert!(validate_threshold(0.0).is_err());
+        assert!(validate_threshold(f32::NAN).is_err());
+        assert!(validate_threshold(f32::INFINITY).is_err());
+        assert!(validate_threshold(1.0).is_err(), "would flag nothing");
+        assert!(validate_threshold(UNCORROBORATED_CEILING + 0.01).is_ok());
+    }
+
+    #[test]
+    fn every_threshold_the_sweep_can_choose_clears_the_ceiling() {
+        // Ties UNCORROBORATED_CEILING, sweep_start_pct, and validate_threshold
+        // together. Retuning the ceiling moves the sweep's floor with it, and
+        // this asserts the two cannot disagree — plus that the range is
+        // non-empty, since an empty sweep would make `select_threshold` fall
+        // through to its default rather than fail.
+        assert!(sweep_start_pct() <= SWEEP_END_PCT, "the sweep range is empty");
+        for pct in sweep_start_pct()..=SWEEP_END_PCT {
+            let t = pct as f32 / 100.0;
+            assert!(
+                validate_threshold(t).is_ok(),
+                "the sweep can choose {t}, which validate_threshold rejects"
+            );
+        }
+    }
+
+    #[test]
+    fn select_threshold_keeps_the_lowest_threshold_that_achieves_the_best_f1() {
+        // Both ring members at 0.9 and one clean user at 0.1, so F1 is 1.0
+        // across the whole sweep. A higher threshold with equal F1 is a narrower
+        // net for no measured gain, so the lowest is the honest pick.
+        let cohorts = cohort(vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])], &["c1"]);
+        let out = outcome(vec![user("u1", 0.9), user("u2", 0.9), user("c1", 0.1)]);
+        let choice = select_threshold(&TuningSplit(cohorts), &out);
+
+        assert_eq!(choice.tuning_f1, Some(1.0));
+        assert_eq!(choice.threshold, sweep_start_pct() as f32 / 100.0);
+        assert_eq!(
+            choice.sweep.len(),
+            (SWEEP_END_PCT - sweep_start_pct() + 1) as usize
+        );
+    }
+
+    #[test]
+    fn a_one_sided_edge_still_joins_a_component() {
+        // Both endpoints normally hold their own copy and the copies can briefly
+        // disagree. Dropping a one-sided edge as inconsistent would split a ring
+        // in half and report the halves as two false alarms.
+        let mut u2 = user("u2", 0.9);
+        link(&mut u2, "u1");
+        let comps = flagged_components(&[user("u1", 0.9), u2], 0.55);
+        assert_eq!(comps.len(), 1, "{comps:?}");
+        assert_eq!(comps[0].len(), 2);
+    }
+
+    #[test]
+    fn the_flag_line_is_inclusive_on_both_sides_of_the_module() {
+        // `>=`, matching `node_counts`. If the two disagreed, a node could be
+        // counted as a true positive while being absent from every component,
+        // which would show up as precision and ring recall telling different
+        // stories about the same run.
+        assert_eq!(flagged_components(&[user("u1", 0.55)], 0.55).len(), 1);
+        assert_eq!(flagged_components(&[user("u1", 0.54)], 0.55).len(), 0);
+
+        let labels: BTreeMap<NodeId, bool> = [("u1".to_string(), true)].into_iter().collect();
+        assert_eq!(
+            node_counts(&[user("u1", 0.55)], &labels, 0.55).0.tp,
+            1,
+            "node_counts and flagged_components must agree on the boundary"
+        );
+    }
+
+    #[test]
+    fn jaccard_is_bounded_and_never_underflows() {
+        let set = |ids: &[&str]| -> BTreeSet<NodeId> { ids.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(jaccard(&set(&["a", "b"]), &set(&["a", "b"])), 1.0);
+        assert_eq!(jaccard(&set(&["a"]), &set(&["b"])), 0.0);
+        assert_eq!(jaccard(&set(&[]), &set(&[])), 0.0);
+        assert_eq!(jaccard(&set(&[]), &set(&["a"])), 0.0);
+        assert_eq!(jaccard(&set(&["a", "b"]), &set(&["b", "c"])), 1.0 / 3.0);
+        // The union is `len + len - inter`, so a subset relation is where an
+        // unsigned underflow would surface if the intersection were miscounted.
+        assert_eq!(jaccard(&set(&["a", "b", "c"]), &set(&["b"])), 1.0 / 3.0);
     }
 }

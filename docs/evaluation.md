@@ -6,76 +6,129 @@ The evaluation proves whether SCG detects a defined class of synthetic fraud rin
 
 ## Dataset design
 
-Generate labelled users, devices, IPs, cards, transactions, and edges using a recorded seed. The dataset needs both planted fraud rings and deliberately plausible innocent overlaps.
+Generate labelled users, devices, IPs, cards, transactions, and edges from a recorded seed. The dataset needs both planted fraud rings and deliberately plausible innocent overlaps.
+
+The eval dataset uses the full schema — every purchase is a `Transaction` node, `Initiated` from a user and `Involved` with the infrastructure behind it. The dashboard's demo scenarios do not; they are device/card/IP only, because they are sized to be readable on a screen. That means the eval graphs are denser than anything in the demo, and a timing figure from one does not transfer to the other.
 
 ### Positive scenarios
 
-Include at least these topology classes:
+`RingKind`, five classes, one of each per cohort:
 
-| Scenario | Observable pattern | Expected caveat |
+| kind | observable pattern | expected caveat |
 | --- | --- | --- |
-| Shared device | several users reuse a device and a chargeback anchors the neighbourhood | should be detected when the evidence propagates locally |
-| Shared card | several users reuse a card with corroborating hard evidence | high-risk, but must still be evaluated |
-| Device and card | overlap on more than one entity type | intended strong signal |
-| Shared IP only | users share an IP with a chargeback | weaker than device/card because IPs are commonly shared |
-| Timing-only / no shared infrastructure | suspicious timing but no useful graph overlap | expected miss for this architecture |
+| `SharedDevice` | several accounts on one phone, a chargeback anchoring the neighbourhood | the canonical case; should be detected once evidence propagates locally |
+| `SharedCard` | several accounts on one card with corroborating hard evidence | the strongest signal available, because card reuse across unrelated people is rare |
+| `DeviceAndCard` | overlap on both | strongest structural signature — and the exact shape a family also has, which is why the `Family` control exists |
+| `SharedIpOnly` | accounts share an IP and nothing else | expected to score poorly, and discounted in two independent places: `UsedIp` carries edge weight 0.35 in the contagion term, and contributes 0.05 per head to fan-in suspicion against 0.18 for a device and 0.22 for a card. Cafés and carrier NAT produce this pattern by the thousand. A tradeoff with a number attached, not an oversight. |
+| `NoSharedInfra` | correlated only by timing and amount | invisible to this architecture by construction, since the graph encodes shared infrastructure rather than temporal correlation. Planted anyway and reported as a blind spot, because a recall figure computed over only the detectable classes is a different figure. |
+
+`dark_ring_rate` controls what fraction of rings carry no chargeback anywhere. It defaults to `0.0`, so a default run contains none. Those rings are bounded by the corroboration ceiling and cannot be flagged at any valid threshold, so raising the rate lowers recall without changing detection at all — which is exactly why it is a flag anyone can inspect rather than a constant buried in the generator. The report prints the count alongside recall for the same reason.
 
 ### Negative scenarios
 
-The negative set is equally important. Include public Wi-Fi, family device/card sharing, shared office networks, and ordinary benign transactions. These cases test whether structural coincidence alone is kept below the flag line.
+`InnocentKind`, three classes, one of each per cohort, plus unaffiliated background traffic:
+
+| kind | why it is in the dataset |
+| --- | --- |
+| `PublicWifi` | tens of unrelated accounts on one IP — the largest fan-in in the dataset by design. A monotonic fan-in term makes this the top false positive, which is what the banded curve exists to prevent. |
+| `Family` | one tablet, one card, three to five people. Structurally identical to a `DeviceAndCard` ring. |
+| `SharedOffice` | one shared desktop and one shared IP, eight to fifteen people. |
+
+`innocent_chargeback_rate` and `background_chargeback_rate` put genuine disputes inside legitimate groups. Omitting them would be the single easiest way to inflate precision: an innocent population with no chargeback anywhere is trivially clean, and a precision figure measured against it measures nothing.
 
 Synthetic data is allowed only to label and measure detection. It must not implement attack execution or instructions.
 
 ## Split discipline
 
-1. Generate all planted rings and assign each a stable identifier.
-2. Reserve approximately 20% of rings as the held-out split before changing thresholds or model prompts.
-3. Use only the remaining tuning split to select score thresholds and configuration choices.
+The split is on **cohorts**, not on rings, and the distinction is the whole point. A cohort is a self-contained population — a few rings, a few innocent groups, some unaffiliated background traffic — with no edges crossing its boundary. Splitting on rings would leave a held-out ring sharing a device or a card with a tuning ring, so a threshold chosen on one would have been chosen partly on the other. That is leakage, and cohort isolation is what rules it out structurally rather than by care.
+
+1. Generate cohorts from a recorded seed. Ring and innocent kinds are assigned round-robin across the whole dataset, not per cohort, so both splits are guaranteed to contain every kind and no per-kind figure is ever computed over zero examples.
+2. Reserve `holdout_fraction` of cohorts — 20% by default, at least one, never all — taken from the tail of a seeded shuffle so the split is reproducible from the dataset seed alone. The shuffle uses an independent RNG stream, so changing the fraction does not perturb the graphs themselves.
+3. Use only the tuning split to select the score threshold and configuration.
 4. Freeze those choices.
 5. Run the complete held-out split once through the identical ingestion and scoring path.
 
-Do not tune after looking at held-out examples. Do not substitute a hand-picked “good” ring for the full split. The report must include the dataset seed, split counts, model/backend identifiers, and exact engine configuration.
+`TuningSplit` and `HeldOutSplit` are separate types rather than two `Vec<Cohort>`s, so passing held-out data to threshold selection is a compile error instead of a code-review question.
+
+Do not tune after looking at held-out examples. Do not substitute a hand-picked “good” ring for the full split. The report includes the dataset seed, split counts, backend identifier, and exact engine configuration.
 
 ## Metrics
 
 Report at minimum:
 
 - node-level precision, recall, F1, and false-positive rate;
-- ring-level precision and recall, matching detected and planted components at Jaccard similarity >= 0.5;
-- latency for a fixed batch size, including the exact hardware and build mode;
+- ring-level precision and recall, matching detected and planted components at Jaccard similarity >= 0.5 (`metrics::MATCH_JACCARD`) — a lower bar would let a component containing one ring member plus a café's worth of unrelated users count as a detection;
+- wall time, reported as submit plus settle per phase, with the split size, machine, and build mode alongside it;
 - diagnosis-budget cap hits and `NeedsHumanReview` counts; and
 - a table of false positives and false negatives with an explanation.
 
-A sensible score-threshold sweep is performed on the tuning split only. The final chosen threshold must not be below the uncorroborated confidence ceiling, because doing so would invalidate the design’s precision guarantee.
+A run in which more than about 1% of nodes hit the per-node diagnosis cap has measured the cap, not the detector. The report warns about this explicitly; raise it with `--max-diagnoses` and re-run before quoting anything above the warning.
+
+A score-threshold sweep is performed on the tuning split only, and that is a type-level guarantee rather than a convention: `metrics::select_threshold` accepts a `TuningSplit`, so handing it held-out data does not compile.
+
+The chosen threshold can never sit at or below the uncorroborated confidence ceiling (`UNCORROBORATED_CEILING`, 0.45), because below the ceiling a node with no hard evidence in range becomes flaggable and the ceiling stops being a bound at all. Two places enforce this: the sweep starts at `floor(ceiling × 100) + 1` percentage points, derived from the constant so retuning it cannot leave a stale bound behind, and `validate_threshold` rejects a hand-supplied `--threshold` that violates it.
 
 ## Baselines and comparison
 
-The rule scorer is the first baseline. When a local LLM scorer and an API-backed scorer are available, both must run through the same dataset generator, split, scorer interface, threshold-selection procedure, and metric calculator.
+The rule scorer is the first baseline. A local LLM scorer and an API-backed scorer must each run through the same dataset generator, the same split, the same `Scorer` interface, the same threshold-selection procedure, and the same metric calculator. `--scorer` is the only thing that changes between runs.
 
-| Measure | Local in-process model | API model |
-| --- | --- | --- |
-| 500-record latency | measured | measured |
-| Held-out precision/recall | measured | measured |
-| Cost | measured and stated as marginal local cost | measured |
-| Failure routing | `NeedsHumanReview` | `NeedsHumanReview` |
+| measure | where it comes from |
+| --- | --- |
+| held-out precision, recall, F1, FPR | the `held-out node-level` section, at a threshold chosen on tuning data |
+| held-out ring recall and component precision | the `held-out ring-level` section, at Jaccard ≥ 0.5 |
+| wall time | the `cost and behaviour` section: submit and settle milliseconds, reported per phase rather than as one total, so building the graph is not confused with reacting to evidence |
+| scoring calls | total diagnoses, diagnoses per live node, and messages — per phase and overall |
+| failure routing | `NeedsHumanReview` counts, and the `escalated to human review` line |
 
-The expected trade-off may be lower accuracy on hard cases in exchange for local latency and marginal cost. The report should state the result that was observed, not the result that makes the pitch sound strongest.
+Two things about that table are worth being explicit about, because the obvious version of this comparison is dishonest.
+
+**There is no cost column, because the harness does not measure money.** It counts scoring calls. Turning a call count into a figure in rupees or dollars requires a price the harness has no way to know, and a per-token price multiplied by a call count is an assumption presented as a measurement. State the call counts, state the price you are assuming, and let the arithmetic be visible and checkable — do not print a currency figure as if it came out of the run.
+
+**There is no fixed-batch latency figure**, and one should not be introduced. Wall time here is submit plus settle over a whole split, which depends on the split size, the machine, and the build mode. Any latency claim must carry all three, and the two sides of a comparison must have run on the same one.
+
+The `api` backend is behind `--features api` and the local one behind `--features llama`. A binary built without a backend rejects a spec naming it rather than falling back to the stub, so a comparison cannot silently become one column of real model output and one column of a fixed synthetic answer.
+
+The expected trade-off is lower accuracy on hard cases in exchange for local latency and no per-call charge. Report what the run produced, including the case where the API model wins.
 
 ## Required graceful failure
 
-At least one evaluation/demo case must deliberately produce malformed or unparseable inference output. The correct result is a visible `NeedsHumanReview` audit record, no process crash, and no fabricated confidence update.
+The plan asks for one demonstrated graceful failure. There are three ways to reach it, at three scales, and they are deliberately not the same test.
 
-## Report template
+| how | scale | what it proves |
+| --- | --- | --- |
+| `--scorer always-review` | the whole held-out split | every node in a real dataset routes to review, and the harness still produces a valid, non-crashing report. The metrics collapse to a known shape rather than to zeros. |
+| `--scorer malformed` | the whole held-out split | the same, but through the actual inference crate — prompt construction, pool, parser — with unparseable completions rather than a scorer that short-circuits. |
+| the *Model returns garbage* dashboard scenario | one six-node graph, live | an operator can read the parse failure in a node's audit log and see that belief did not move. |
 
-```text
-Dataset seed: …
-Tuning / held-out rings: … / …
-Backend and model: …
-Selected threshold (tuning only): …
-Held-out node metrics: precision …, recall …, F1 …, FPR …
-Held-out ring metrics: precision …, recall …
-Latency: … for … records on …
-Diagnosis-cap hits: …
-NeedsHumanReview: …
-Misses and why: …
-```
+In all three the correct result is identical: a visible `NeedsHumanReview` audit record naming a reason, no process crash, no invented confidence update, and no silent fall back to the rule engine — which would make the model column of a comparison secretly part rules.
+
+`--scorer stub` is not this test. It runs the pool with no model behind it and returns a fixed synthetic answer, so it measures plumbing. The report labels it `no-model` for exactly that reason: a stub result must never be quotable as a model result.
+
+## Report
+
+The report is generated, not filled in. `scg-eval` renders it from the run it just performed, prints it to stdout, and writes the same text to `--out` and the same structure to `--json`, so there is no step at which a number is transcribed by hand.
+
+**A run whose graph never settled exits non-zero.** The report still prints, but the process fails, because a harness that reported unusable results as success is how a bad number ends up on a slide. Release mode is also not optional: the metabolic sweep and the brute-force vector index are hot loops, and a debug build's timings measure the build rather than the system.
+
+Sections, in the order they appear:
+
+| section | what it is for |
+| --- | --- |
+| header | scorer, dataset seed, split counts, chosen threshold and its tuning-split F1 |
+| `validity` | whether both graphs reached a standstill before measurement, unlabeled nodes, undeliverable signals, rejected links. Read this before anything below it. |
+| `held-out population` | how many rings and innocent groups the measured split actually contained, including how many rings had no evidence anywhere |
+| `held-out node-level` | precision, recall, F1, FPR, per entity type, plus false positives grouped by which legitimate pattern produced them |
+| `held-out ring-level` | recall over all planted rings *and* over structurally addressable ones separately, component precision, per ring kind |
+| `misses, with cause` | every unmatched ring with its best Jaccard and why it was missed |
+| `false alarms, with cause` | every falsely detected component and the legitimate pattern it came from |
+| `cost and behaviour` | per-phase submit and settle timings, diagnosis counts, messages, review escalations, and how many nodes hit the per-node scoring cap |
+| `threshold sweep, tuning split only` | the sweep, labelled with the fact that it starts above the uncorroborated ceiling |
+| `known blind spots` | stated in the output rather than left for a reader to find |
+
+Three rules are enforced in the renderer itself:
+
+- Every headline number is printed next to the thing that could invalidate it. Recall sits beside the count of rings that had no evidence to be found by; precision sits beside how many innocent groups carried a genuine chargeback; both sit under whether the graph settled.
+- An undefined metric prints as `n/a`, never `0.00`. "Flagged nothing" and "was wrong about everything" are different results and must not render identically.
+- Known blind spots are named in the output. A limitation stated up front is a design boundary; the same limitation found by a judge is a credibility problem.
+
+A run whose `validity` section reports an unsettled graph, or a non-zero undeliverable-signal count, has not produced a usable metric. Fix the input and re-run rather than quoting the numbers underneath.

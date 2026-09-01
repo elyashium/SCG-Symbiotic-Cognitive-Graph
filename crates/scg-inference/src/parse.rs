@@ -24,9 +24,11 @@
 //! emits confident noise, which costs precision in the one place precision is the
 //! whole point.
 //!
-//! There is no `unwrap`, `expect`, or indexing-by-range in this crate, and that is
-//! meant to be checkable with `grep` rather than taken on trust — which is why a
-//! few places here use `match` where `unwrap_or_else` would have read fine.
+//! No function in this module can panic on any input: `parse_outcome` is total, and
+//! the one arm that is unreachable is still written as a value rather than an
+//! `unwrap`, so staying unreachable is not load-bearing. A few places use `match`
+//! where a combinator would have read more smoothly, for the same reason. See the
+//! crate docs for the grep that checks this and what it should print.
 
 use crate::clip_chars as truncate_chars;
 use scg_core::InferenceOutcome;

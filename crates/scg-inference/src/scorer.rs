@@ -194,8 +194,16 @@ impl Scorer for ModelScorer {
 }
 
 impl ModelScorer {
-    /// Every non-score path goes through here, so the review counter cannot drift
-    /// from the number of reviews actually returned.
+    /// Every path that fails *before* the backend produced text goes through here —
+    /// shed, timeout, worker gone, backend error — so those four cannot drift from
+    /// the number of reviews actually returned.
+    ///
+    /// The fifth path does not, and cannot: when `parse_outcome` rejects a completion
+    /// it has already built the `NeedsHumanReview` with the parser's own reason,
+    /// naming which keys were present. Routing it through here would either discard
+    /// that reason or increment `review` twice. So `score` increments the counter
+    /// itself on that branch, and the invariant to preserve is
+    /// `calls == scored + review`, not "all reviews are built here".
     fn review(&self, reason: impl Into<String>) -> InferenceOutcome {
         self.counters.review.fetch_add(1, Ordering::Relaxed);
         InferenceOutcome::review(reason)

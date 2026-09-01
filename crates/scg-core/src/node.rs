@@ -127,13 +127,18 @@ impl CognitiveNode {
         loop {
             let Some(msg) = self.inbox.recv().await else {
                 // Every sender dropped: the registry entry is gone and no one can
-                // reach us. Exit quietly.
+                // reach us. `None` also means the queue is empty, so there is
+                // nothing left to account for.
                 break;
             };
             match msg {
                 Message::Shutdown => {
                     self.registry.message_handled();
-                    break;
+                    // Shutdown is broadcast to every node at once, so messages
+                    // from an in-flight cascade are very likely sitting behind it.
+                    self.registry.deregister(&self.id);
+                    self.abandon_queued();
+                    return;
                 }
                 Message::Inspect {
                     include_audit,
@@ -147,13 +152,43 @@ impl CognitiveNode {
                     let flow = self.handle(ev).await;
                     self.registry.message_handled();
                     if let Flow::Stop(reason) = flow {
+                        // `depart` deregisters, so no further send can be counted
+                        // against us before the drain below.
                         self.depart(&reason);
+                        self.abandon_queued();
                         return;
                     }
                 }
             }
         }
         self.registry.deregister(&self.id);
+    }
+
+    /// Account for messages that arrived but will never be handled, because this
+    /// node is leaving.
+    ///
+    /// `GraphRegistry::send` increments the in-flight counter *before* the message
+    /// enters the channel, and only `message_handled` decrements it. That ordering
+    /// is what makes `quiesce` sound: the count can never bottom out in the middle
+    /// of a cascade. But it means dropping the receiver with messages still queued
+    /// abandons their increments permanently — `in_flight` acquires a floor above
+    /// zero, `quiesce` never sees the zero it requires, and the eval harness fails
+    /// a run that was fine. So the exit paths drain instead of dropping.
+    ///
+    /// Callers must deregister first. Once the mailbox entry is gone, `send` finds
+    /// no address and counts the message undeliverable without incrementing, which
+    /// bounds what this has to drain to messages queued before that point.
+    /// `close` then stops any sender that already cloned the channel, so the loop
+    /// terminates rather than racing an active cascade.
+    fn abandon_queued(&mut self) {
+        self.inbox.close();
+        // A queued `Inspect` is dropped with its `oneshot::Sender`, which makes the
+        // asker's await resolve `Err` immediately. `GraphRegistry::inspect` already
+        // maps that to `None`, and that is the honest answer: the node is gone, so
+        // there is no snapshot to give.
+        while self.inbox.try_recv().is_ok() {
+            self.registry.message_handled();
+        }
     }
 
     async fn handle(&mut self, ev: Event) -> Flow {
@@ -689,7 +724,8 @@ impl CognitiveNode {
         }
     }
 
-    /// Leave the graph: tell neighbours, drop the mailbox, stop.
+    /// Leave the graph: tell neighbours, then give up the address. The caller
+    /// drains whatever was already queued (`abandon_queued`).
     fn depart(&mut self, reason: &str) {
         let mut seen: HashSet<&str> = HashSet::new();
         for edge in &self.edges {
@@ -707,6 +743,9 @@ impl CognitiveNode {
             id: self.id.clone(),
             reason: reason.to_string(),
         });
+        // This is the one exit that is a prune. Shutdown is not, and neither is
+        // running out of senders.
+        self.registry.note_pruned();
         self.registry.deregister(&self.id);
     }
 }

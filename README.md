@@ -6,6 +6,15 @@ SCG is a defense-only prototype for detecting synthetic fraud and abuse rings. I
 
 > Detection improves when a chargeback or risk signal causes affected entities to reason locally through mailbox events, rather than waiting for an external scheduled service to scan the whole graph.
 
+## Status
+
+**Nothing in this repository has been compiled or run yet.** All four crates and the
+dashboard are written; no `cargo build`, no `cargo test`, and no `npm install` has happened.
+Consequently there is no precision, recall, latency, or cost figure anywhere in this repo,
+and there should not be one until `scg-eval` has produced it. See
+[implementation status](docs/implementation-status.md) for what that means in practice, and
+which two files the default build does not even typecheck.
+
 
 ## What makes SCG different
 
@@ -34,13 +43,13 @@ There is no central loop that repeatedly asks “which nodes should I score now?
 | Path | Role |
 | --- | --- |
 | [`crates/scg-core`](crates/scg-core) | Actor engine, event protocol, local rule scorer, audit log, metabolism, and epistemic-reorganization interface. No model loading or network I/O. |
-| [`crates/scg-eval`](crates/scg-eval) | Synthetic labelled dataset generation and held-out evaluation harness. |
-| [`crates/scg-inference`](crates/scg-inference) | In-process LLM and embedding worker pools; CPU-bound calls are kept off Tokio. |
-| [`crates/scg-server`](crates/scg-server) | Axum HTTP/WebSocket boundary and dashboard event bridge. |
-| [`frontend`](frontend) | Vite/React dashboard using `vis-network` as an imperative live graph. |
-| [`docs`](docs) | Architecture, evaluation protocol, build plan, and demo runbook. |
+| [`crates/scg-eval`](crates/scg-eval) | Synthetic labelled dataset generation and held-out evaluation harness. Every number reported about SCG comes from here. |
+| [`crates/scg-inference`](crates/scg-inference) | In-process model worker pool on dedicated OS threads, prompt construction, and a total parser that resolves unusable output to `NeedsHumanReview`. Model backends are behind features and off by default. |
+| [`crates/scg-server`](crates/scg-server) | Axum HTTP/WebSocket boundary. Holds no node state: every read is an `Inspect` message the node answers itself. |
+| [`frontend`](frontend) | Vite/React dashboard using `vis-network` as an imperative live graph. Stream-driven; no polling. |
+| [`docs`](docs) | Architecture, evaluation protocol, build plan, demo runbook, and current status. |
 | [`examples/scenarios`](examples/scenarios) | Small labelled demonstration fixtures only. |
-| [`models`](models) | Local model download location; weights are Git-ignored. |
+| [`models`](models) | Local model download location; weights are Git-ignored. There is no embedding model — the structural fingerprint the reorganizer indexes is 22 floats computed in-process from a node's own topology. |
 
 ## How detection works
 
@@ -84,11 +93,44 @@ See the full [build plan](docs/build-plan.md).
 
 ## Local development
 
-The intended checks once the remaining workspace crates are scaffolded are:
+Requires **Rust 1.82** or newer (`rust-version` in the root `Cargo.toml`; axum 0.8 needs
+≥1.78) and Node 18+ for the dashboard.
 
-```powershell
+```bash
+cargo build --workspace
 cargo test -p scg-core
-cargo run -p scg-eval -- --help
 ```
 
-Keep model files, API keys, generated reports, and frontend dependencies out of Git. See [`.gitignore`](.gitignore).
+The measurement — a labelled synthetic graph, a tuning/held-out split, and a report:
+
+```bash
+cargo run --release -p scg-eval
+```
+
+`--help` lists every knob, including the ones that would inflate a result if quietly
+adjusted (`--innocent-chargeback-rate`, `--dark-ring-rate`, `--threshold`). They are flags
+so that anyone can check a figure was not obtained by moving them.
+
+The dashboard, in two terminals:
+
+```bash
+cargo run -p scg-server
+```
+
+```bash
+cd frontend && npm install && npm run dev
+```
+
+Then open <http://localhost:5173>. The vite dev server proxies both `/api` and `/ws`, so
+the page and the API share an origin and CORS stays out of the normal path.
+
+A model is optional and off by default. `cargo build --workspace` compiles without one, and
+the demo scenarios — including the graceful-degradation one — need no weights:
+
+```bash
+./scripts/fetch-models.sh list
+cargo run --release -p scg-eval --features llama -- --scorer 'llama:models/<file>.gguf#chatml'
+```
+
+Keep model files, API keys, generated reports, and frontend dependencies out of Git. See
+[`.gitignore`](.gitignore).

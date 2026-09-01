@@ -440,9 +440,40 @@ pub fn render(r: &EvalReport) -> String {
     );
     let _ = writeln!(
         w,
-        "live nodes {}   spawned {}   pruned {}   implicit edges {}",
-        hr.stats.live_nodes, hr.stats.spawned, hr.stats.pruned, hr.stats.implicit_edges
+        "live nodes {}   spawned {}   implicit edges {}",
+        hr.stats.live_nodes, hr.stats.spawned, hr.stats.implicit_edges
     );
+    // `for_eval` sets the metabolic tick to an hour precisely so no sweep fires
+    // inside a measurement window, so normally this is 0 and a non-zero value means
+    // the graph changed underneath the measurement. `--metabolism-stress` compresses
+    // the timescale deliberately, and there prunes are the thing being measured — so
+    // the warning is conditioned on the tick that was actually configured rather
+    // than on the count alone. Counts metabolic prunes only; a graph reset between
+    // phases is not one.
+    let decay_expected = r.engine.metabolism.enabled
+        && r.engine.metabolism.tick < std::time::Duration::from_secs(60);
+    let _ = writeln!(
+        w,
+        "pruned by metabolism during the run : {}{}",
+        hr.stats.pruned,
+        if hr.stats.pruned > 0 && !decay_expected {
+            "   <- unexpected; see below"
+        } else if decay_expected {
+            "   (decay compressed by --metabolism-stress; this is the measurement)"
+        } else {
+            ""
+        }
+    );
+    if hr.stats.pruned > 0 && !decay_expected {
+        let _ = writeln!(
+            w,
+            "  WARNING: metabolism collected {} node(s) mid-run on a {:?} tick, which \
+             should not have been long enough to fire. The graph changed underneath \
+             the measurement, so treat the figures above as suspect and check the \
+             metabolism settings before quoting them.",
+            hr.stats.pruned, r.engine.metabolism.tick
+        );
+    }
     let _ = writeln!(
         w,
         "total diagnoses {}   ({:.2} per live node)",
@@ -473,10 +504,21 @@ pub fn render(r: &EvalReport) -> String {
             cap_pct
         );
     }
+    // Calling this "ordinary" is only true when nodes are actually leaving. With the
+    // eval config's hour-long metabolic tick nothing is being collected, so there is
+    // no benign explanation available and the count should be 0.
     let _ = writeln!(
         w,
-        "undeliverable sends {}   (nodes pruned between lookup and send; ordinary)",
-        hr.stats.undeliverable
+        "undeliverable sends {}{}",
+        hr.stats.undeliverable,
+        if hr.stats.undeliverable == 0 {
+            ""
+        } else if decay_expected {
+            "   (nodes leaving between lookup and send; expected while decay is compressed)"
+        } else {
+            "   <- with metabolism idle no node should have been leaving; a send \
+             found no address, so some part of the cascade did not arrive"
+        }
     );
 
     rule(&mut w, "threshold sweep, tuning split only");

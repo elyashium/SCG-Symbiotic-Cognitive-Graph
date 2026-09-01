@@ -319,6 +319,20 @@ impl ModelRuntime for LlamaRuntime {
         let text = self.template.render(prompt);
         let tokens = ffi::tokenize(model, &text)?;
 
+        // `AddBos::Always` should make this impossible, so this is a guard against the
+        // binding rather than against the model. It matters because it is the one place
+        // in this crate where a bad value would not become a `RuntimeError`: the
+        // sampling index below is `batch.n_tokens() - 1`, which on an empty batch is
+        // `-1` passed into `candidates_ith` — out-of-range indexing on the C++ side, so
+        // a panic or worse rather than an outcome. And this is the module the default
+        // build never typechecks, which is precisely where an assumption about the
+        // binding should be stated as a check.
+        if tokens.is_empty() {
+            return Err(RuntimeError::Backend(
+                "tokenizer returned no tokens for a non-empty prompt".to_string(),
+            ));
+        }
+
         // Refused, not truncated. Cutting the tail of a prompt silently changes the
         // question — the neighbour list, which is the evidence, is at the end — and
         // then reports the answer to that different question as a score. The caller
