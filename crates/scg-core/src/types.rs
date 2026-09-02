@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 pub type NodeId = String;
 
-/// The entity schema. This is the only fintech-specific type in `scg-core`;
-/// swapping it for `Patient/Claim/Provider/Diagnosis` is the whole of what a
-/// domain change costs (see README "beyond fintech").
+/// The entity schema. The fintech variants are the only domain-specific types in
+/// `scg-core`; swapping them for `Patient/Claim/Provider/Diagnosis` is the whole of
+/// what a domain change costs (see README "beyond fintech").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EntityType {
     User,
@@ -19,6 +19,25 @@ pub enum EntityType {
     Ip,
     Card,
     Transaction,
+    /// One chunk of an ingested document, held by the node that owns it.
+    ///
+    /// Not a fraud entity, and it never carries belief — which is the point. It is
+    /// here because the alternative was a second store beside the graph, and then
+    /// "the compute is where the memory is" would have been true of the fraud half
+    /// of the system and false of the document half. A memory node is a mailbox with
+    /// text in it, reachable and inspectable by exactly the same rules as every
+    /// other node.
+    ///
+    /// Consequences, both deliberate:
+    ///
+    /// - It is excluded from the structural epistemic reorganizer. See
+    ///   [`structural_embedding`] — that fingerprint is behavioural, and every memory
+    ///   node with the same edge shape is behaviourally identical, so they would all
+    ///   score ~1.0 against each other and fill their implicit-edge slots with links
+    ///   that mean nothing. Similarity between *chunks* is content similarity, and it
+    ///   lives in the separate index in `memory.rs`.
+    /// - It has no `aggregating_edge`, so fan-in never reads as collusion on it.
+    Memory,
 }
 
 impl EntityType {
@@ -29,15 +48,17 @@ impl EntityType {
             EntityType::Ip => "Ip",
             EntityType::Card => "Card",
             EntityType::Transaction => "Transaction",
+            EntityType::Memory => "Memory",
         }
     }
 
-    pub const ALL: [EntityType; 5] = [
+    pub const ALL: [EntityType; 6] = [
         EntityType::User,
         EntityType::Device,
         EntityType::Ip,
         EntityType::Card,
         EntityType::Transaction,
+        EntityType::Memory,
     ];
 
     fn index(self) -> usize {
@@ -47,7 +68,17 @@ impl EntityType {
             EntityType::Ip => 2,
             EntityType::Card => 3,
             EntityType::Transaction => 4,
+            EntityType::Memory => 5,
         }
+    }
+
+    /// True for entity types that participate in fraud scoring.
+    ///
+    /// The gate, contagion, and metabolism all apply to these. `Memory` does not
+    /// participate: a document chunk has no belief to move, and a chunk that
+    /// acquired one would propagate it to every entity that cited it.
+    pub fn is_scored(self) -> bool {
+        !matches!(self, EntityType::Memory)
     }
 
     /// The edge kind by which this entity aggregates users, if it does.
@@ -60,7 +91,7 @@ impl EntityType {
             EntityType::Device => Some(EdgeType::UsedDevice),
             EntityType::Card => Some(EdgeType::UsedCard),
             EntityType::Ip => Some(EdgeType::UsedIp),
-            EntityType::User | EntityType::Transaction => None,
+            EntityType::User | EntityType::Transaction | EntityType::Memory => None,
         }
     }
 }
@@ -85,6 +116,16 @@ pub enum EdgeType {
     Involved,
     /// Proposed by the epistemic reorganizer, not present in the source data.
     Implicit,
+    /// memory <-> memory, by content similarity. Proposed by the memory index.
+    ///
+    /// Deliberately *not* `Implicit`, even though both are edges the source data did
+    /// not contain, because `Implicit` is load-bearing elsewhere: `ScoringContext`
+    /// collects implicit edges into `implicit_links`, `local_pressure` adds 0.12 per
+    /// link, and `RuleScorer` rule 6 reads them again. Filing content-similarity
+    /// links under that name would make a document chunk's neighbours push fraud
+    /// pressure onto it, and would make the audit trail name the wrong mechanism as
+    /// the proposer.
+    Related,
 }
 
 impl EdgeType {
@@ -96,16 +137,18 @@ impl EdgeType {
             EdgeType::Initiated => "Initiated",
             EdgeType::Involved => "Involved",
             EdgeType::Implicit => "Implicit",
+            EdgeType::Related => "Related",
         }
     }
 
-    pub const ALL: [EdgeType; 6] = [
+    pub const ALL: [EdgeType; 7] = [
         EdgeType::UsedDevice,
         EdgeType::UsedIp,
         EdgeType::UsedCard,
         EdgeType::Initiated,
         EdgeType::Involved,
         EdgeType::Implicit,
+        EdgeType::Related,
     ];
 
     fn index(self) -> usize {
@@ -116,6 +159,7 @@ impl EdgeType {
             EdgeType::Initiated => 3,
             EdgeType::Involved => 4,
             EdgeType::Implicit => 5,
+            EdgeType::Related => 6,
         }
     }
 
@@ -143,6 +187,13 @@ impl EdgeType {
             EdgeType::Initiated => 0.60,
             EdgeType::Involved => 0.50,
             EdgeType::Implicit => 0.35,
+            // Zero, by construction rather than by coincidence. `contagion` computes
+            // `belief * weight`, and a memory node's belief is always 0.0 — but
+            // relying on that would make this term correct only for as long as that
+            // stays true. A content-similarity link between two document chunks is
+            // not evidence about anybody, so it contributes nothing even if a chunk
+            // somehow acquired belief.
+            EdgeType::Related => 0.00,
         }
     }
 }
@@ -188,8 +239,26 @@ impl Edge {
         }
     }
 
+    /// A content-similarity link between two memory nodes.
+    ///
+    /// Carries its similarity so retrieval can rank an expansion hop, and weight
+    /// 0.0 so it can never carry fraud pressure. See [`EdgeType::Related`].
+    pub fn related(target: NodeId, similarity: f32) -> Self {
+        Edge {
+            target,
+            target_type: EntityType::Memory,
+            kind: EdgeType::Related,
+            weight: 0.0,
+            similarity: Some(similarity),
+        }
+    }
+
     pub fn is_implicit(&self) -> bool {
         self.kind == EdgeType::Implicit
+    }
+
+    pub fn is_related(&self) -> bool {
+        self.kind == EdgeType::Related
     }
 }
 
@@ -369,6 +438,167 @@ pub struct NodeSnapshot {
     /// Audit entries evicted by the retention window, so a truncated log is
     /// visibly truncated.
     pub audit_dropped: u64,
+    /// Chunks held by a memory node, in the order they were stored.
+    ///
+    /// Empty for every other entity type. Included unconditionally rather than
+    /// behind the audit flag because for a memory node this *is* the state — the
+    /// analogue of `edges` on an entity node — and a snapshot that omitted it would
+    /// show a node with nothing in it. Bounded by construction: at most
+    /// `MemoryConfig::max_chunks_per_node` entries, each at most
+    /// [`MAX_CHUNK_CHARS`] long.
+    #[serde(default)]
+    pub chunks: Vec<StoredChunk>,
+}
+
+/// Hard ceiling on the text of a single chunk.
+///
+/// The chunker in `scg-ingest` targets something much smaller; this is the limit
+/// enforced at the boundary, on the way into a node, regardless of who built the
+/// chunk. A node's memory has to be bounded by something that is not the good
+/// intentions of its caller.
+pub const MAX_CHUNK_CHARS: usize = 4_000;
+
+/// One chunk of an ingested document, on its way into the node that will own it.
+///
+/// Carries its content embedding, and that vector never leaves the node again — it
+/// is absent from [`StoredChunk`] on purpose. The node needs it to recompute its own
+/// centroid and to score its chunks against a retrieval query; nobody outside needs
+/// it at all, and shipping a float array through every snapshot and HTTP response
+/// would be pure weight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryChunk {
+    /// Stable, human-meaningful, and used verbatim as a citation source.
+    /// Conventionally `<doc>#<ordinal>`.
+    pub id: String,
+    pub doc: String,
+    pub ordinal: usize,
+    pub text: String,
+    /// L2-normalized content embedding. Not the structural fingerprint — see
+    /// [`structural_embedding`] for why the two must not be confused.
+    pub vector: Vec<f32>,
+}
+
+impl MemoryChunk {
+    pub fn new(
+        doc: impl Into<String>,
+        ordinal: usize,
+        text: impl Into<String>,
+        vector: Vec<f32>,
+    ) -> Self {
+        let doc = doc.into();
+        MemoryChunk {
+            id: format!("{doc}#{ordinal}"),
+            doc,
+            ordinal,
+            text: clip_chars(text.into().trim(), MAX_CHUNK_CHARS),
+            vector,
+        }
+    }
+
+    pub fn chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// The outside-visible form: everything except the embedding.
+    pub fn view(&self) -> StoredChunk {
+        StoredChunk {
+            id: self.id.clone(),
+            doc: self.doc.clone(),
+            ordinal: self.ordinal,
+            chars: self.chars(),
+            text: self.text.clone(),
+        }
+    }
+}
+
+/// A stored chunk as reported in a snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredChunk {
+    pub id: String,
+    pub doc: String,
+    pub ordinal: usize,
+    pub chars: usize,
+    pub text: String,
+}
+
+/// What happened to a chunk handed to a node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result")]
+pub enum StoreResult {
+    Stored {
+        node_id: NodeId,
+        chunk_id: String,
+        /// Chunks the node now holds, so a caller can see clustering happen.
+        chunks_in_node: usize,
+    },
+    /// The node declined. Full, a duplicate id, or not a memory node at all.
+    ///
+    /// A rejection rather than a silent overwrite: ingesting the same document twice
+    /// should report that it was already there, not quietly double the corpus and
+    /// halve every similarity score by diluting centroids with copies of themselves.
+    Rejected {
+        node_id: NodeId,
+        chunk_id: String,
+        reason: String,
+    },
+}
+
+impl StoreResult {
+    pub fn stored(&self) -> bool {
+        matches!(self, StoreResult::Stored { .. })
+    }
+
+    pub fn node_id(&self) -> &str {
+        match self {
+            StoreResult::Stored { node_id, .. } | StoreResult::Rejected { node_id, .. } => node_id,
+        }
+    }
+}
+
+/// What a memory node volunteers about its contents after a write.
+///
+/// The memory index is fed by these and never reaches into a node to compute a
+/// centroid — same rule, same reason, as [`NeighborDisclosure`] and
+/// [`PendingEmbedding`]. Push, never pull.
+#[derive(Debug, Clone)]
+pub struct MemoryDisclosure {
+    pub node_id: NodeId,
+    /// Mean of the node's chunk vectors, L2-normalized. The thing placement
+    /// compares against.
+    pub centroid: Vec<f32>,
+    pub chunks: usize,
+    /// Distinct documents represented here, so a placement decision can be
+    /// explained in terms a reader recognises.
+    pub docs: Vec<String>,
+}
+
+/// A retrieval request delivered to a memory node.
+///
+/// The node scores its *own* chunks and returns the best few. That is the point
+/// rather than an implementation detail: the comparison runs in the task that owns
+/// the text, so no index anywhere holds a copy of the corpus, and there is no
+/// central retriever to scan it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkQuery {
+    /// L2-normalized query embedding, same embedder as the chunks.
+    pub vector: Vec<f32>,
+    pub k: usize,
+}
+
+/// A chunk a memory node returned, with the similarity it computed itself.
+///
+/// Deliberately narrow. It carries stored text and provenance and nothing else — no
+/// belief, no audit, no edges. Retrieval is the one read that has to cross from
+/// outside into a node's contents, so it is shaped so that crossing it cannot leak a
+/// fraud verdict even by accident.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetrievedChunk {
+    pub node_id: NodeId,
+    pub chunk_id: String,
+    pub doc: String,
+    pub ordinal: usize,
+    pub text: String,
+    pub similarity: f32,
 }
 
 /// Fixed-width structural fingerprint of a node, used by the epistemic
@@ -380,7 +610,31 @@ pub struct NodeSnapshot {
 /// manufactures evidence out of its own output. The fingerprint is behavioural
 /// only, so an implicit edge means "these two behave alike", which is a claim
 /// the graph did not already contain.
-pub const EMBED_DIM: usize = 22;
+///
+/// Being behavioural is also why [`EntityType::Memory`] is excluded from the sweep
+/// that consumes this. Every memory node with the same edge shape produces very
+/// nearly the same vector, so a sweep over them would find ~1.0 similarity
+/// everywhere and spend each node's whole implicit-edge budget on links that carry
+/// no information. Chunk-to-chunk similarity is a question about *content*, and it
+/// is answered by the separate index over content centroids in
+/// [`crate::memory`].
+///
+/// Slot layout, in order: entity-type one-hot (`0..6`), edge-kind histogram
+/// normalized by degree (`6..13`), then eleven scalars (`13..=23`) with a constant
+/// bias in the last.
+///
+/// Derived from [`EntityType::ALL`] and [`EdgeType::ALL`] rather than written down,
+/// because the hand-written version is an index-out-of-bounds panic waiting for
+/// whoever adds the next variant — and it would fire from inside a node's handler,
+/// where a panic takes the actor down and every message queued behind it with it.
+pub const EMBED_DIM: usize = SCALAR_BASE + SCALAR_SLOTS;
+
+/// Where the edge-kind histogram starts. Immediately after the entity one-hot.
+const EDGE_HIST_BASE: usize = EntityType::ALL.len();
+/// Where the scalar block starts.
+const SCALAR_BASE: usize = EDGE_HIST_BASE + EdgeType::ALL.len();
+/// Scalars after the histogram, bias included.
+const SCALAR_SLOTS: usize = 11;
 
 #[derive(Debug, Clone)]
 pub struct PendingEmbedding {
@@ -402,10 +656,14 @@ pub fn structural_embedding(
 
     let degree = edges.len() as f32;
     for e in edges {
-        v[5 + e.kind.index()] += 1.0;
+        v[EDGE_HIST_BASE + e.kind.index()] += 1.0;
     }
     if degree > 0.0 {
-        for slot in v.iter_mut().skip(5).take(6) {
+        for slot in v
+            .iter_mut()
+            .skip(EDGE_HIST_BASE)
+            .take(EdgeType::ALL.len())
+        {
             *slot /= degree;
         }
     }
@@ -418,17 +676,18 @@ pub fn structural_embedding(
         0.0
     };
 
-    v[11] = (degree + 1.0).ln() / 6.0;
-    v[12] = if degree > 0.0 { shared / degree } else { 0.0 };
-    v[13] = (hard_signals as f32).min(4.0) / 4.0;
-    v[14] = (fan_in.users as f32 + 1.0).ln() / 5.0;
-    v[15] = (fan_in.devices as f32 + 1.0).ln() / 5.0;
-    v[16] = (fan_in.ips as f32 + 1.0).ln() / 5.0;
-    v[17] = (fan_in.cards as f32 + 1.0).ln() / 5.0;
-    v[18] = (implicit + 1.0).ln() / 3.0;
-    v[19] = (age_secs.max(0.0) + 1.0).ln() / 12.0;
-    v[20] = mean_w;
-    v[21] = 1.0;
+    let s = SCALAR_BASE;
+    v[s] = (degree + 1.0).ln() / 6.0;
+    v[s + 1] = if degree > 0.0 { shared / degree } else { 0.0 };
+    v[s + 2] = (hard_signals as f32).min(4.0) / 4.0;
+    v[s + 3] = (fan_in.users as f32 + 1.0).ln() / 5.0;
+    v[s + 4] = (fan_in.devices as f32 + 1.0).ln() / 5.0;
+    v[s + 5] = (fan_in.ips as f32 + 1.0).ln() / 5.0;
+    v[s + 6] = (fan_in.cards as f32 + 1.0).ln() / 5.0;
+    v[s + 7] = (implicit + 1.0).ln() / 3.0;
+    v[s + 8] = (age_secs.max(0.0) + 1.0).ln() / 12.0;
+    v[s + 9] = mean_w;
+    v[s + 10] = 1.0;
 
     l2_normalize(&mut v);
     v
@@ -480,5 +739,27 @@ pub fn clamp01(x: f32) -> f32 {
         0.0
     } else {
         x.clamp(0.0, 1.0)
+    }
+}
+
+/// Truncate to `max` characters, appending `…` if anything was cut.
+///
+/// By character, not by byte. `&s[..400]` panics when byte 400 lands inside a
+/// multi-byte sequence, and an ingested document containing an em-dash or a
+/// non-Latin script is entirely ordinary. So the obvious version of this function
+/// is a panic on valid input, reached without a single `unwrap` — which is why
+/// every externally-sourced string that goes into a prompt, an audit entry, or a
+/// rendered answer passes through here.
+pub fn clip_chars(s: &str, max: usize) -> String {
+    let mut cut = None;
+    for (n, (byte_idx, _)) in s.char_indices().enumerate() {
+        if n == max {
+            cut = Some(byte_idx);
+            break;
+        }
+    }
+    match cut {
+        Some(idx) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
     }
 }

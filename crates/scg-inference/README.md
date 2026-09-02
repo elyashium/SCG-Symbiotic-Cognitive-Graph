@@ -150,9 +150,16 @@ harness (`--scorer malformed`).
 ./scripts/fetch-models.sh          # or `list`, or `small`
 ```
 
-No embedding model is needed. The structural fingerprint the epistemic reorganizer indexes
-is 22 floats computed from a node's own topology (`scg_core::structural_embedding`), so
-there is no sentence-transformer in this system to download.
+No embedding model is needed for the fraud half. The structural fingerprint the epistemic
+reorganizer indexes is 24 floats computed from a node's own topology
+(`scg_core::structural_embedding`), so there is no sentence-transformer to download for it.
+
+Document retrieval is the other vector space, and it is a separate question. Its default —
+`--embedder hash` — is in-process feature hashing, 256 floats, also with nothing to
+download. A real embedding model is one runtime flag away (`--embedder ollama`) and needs
+no rebuild, because the transport is the same plain-HTTP client as everything else here.
+The two spaces are never mixed: `structural_embedding` is behavioural and excludes
+confidence; a content embedding is about what a chunk says.
 
 ## Layout
 

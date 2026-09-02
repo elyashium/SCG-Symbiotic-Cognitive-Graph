@@ -11,7 +11,7 @@
 //! ## Index choice
 //!
 //! `BruteForceIndex` is exact cosine over every indexed vector. At the scale this
-//! system runs at — thousands of nodes, 22-dimensional fingerprints — that is a
+//! system runs at — thousands of nodes, 24-dimensional fingerprints — that is a
 //! few million floating-point operations per sweep, which is cheaper than the
 //! HNSW graph maintenance it would replace, and it has no recall loss to reason
 //! about.
@@ -24,6 +24,17 @@
 //! without making it better. [`VectorIndex`] is the seam if the node count ever
 //! makes that trade worth taking, and the reorganizer above it does not care which
 //! implementation answers.
+//!
+//! ## What is deliberately not in here
+//!
+//! Memory nodes. [`crate::types::structural_embedding`] describes *behaviour* —
+//! entity type, edge-kind mix, fan-in, age — and every memory node holding a
+//! paragraph or two looks behaviourally identical to every other one: same type,
+//! same edge histogram, same degree. They would score ~1.0 against each other
+//! regardless of content, so each would spend its entire implicit-edge budget within
+//! a sweep or two on links that carry no information, crowding out any real one.
+//! Content similarity between memory nodes lives in [`crate::memory`] instead, over
+//! a different vector and proposing a different edge kind.
 
 use crate::config::EngineConfig;
 use crate::event::{Event, Message};
@@ -145,6 +156,18 @@ pub fn spawn_reorganizer_with(
             loop {
                 match pending.try_recv() {
                     Ok(p) => {
+                        // Memory nodes are dropped here, before the index, not
+                        // filtered at search time — an entry that can never be a
+                        // legitimate answer should not be in the structure being
+                        // searched. `CognitiveNode` already declines to report a
+                        // structural fingerprint for a memory node, so in a correct
+                        // build this branch never fires; it is here because the cost
+                        // of being wrong is silent (budgets consumed by meaningless
+                        // edges) rather than loud, and a second check costs one
+                        // comparison per fingerprint. See the module docs.
+                        if p.entity_type == EntityType::Memory {
+                            continue;
+                        }
                         batch.insert(p.node_id.clone(), p);
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,

@@ -31,7 +31,7 @@
 #     report.
 #
 # No embedding model is downloaded. The structural fingerprint the epistemic reorganizer
-# indexes is 22 floats computed from a node's own topology (`scg_core::structural_embedding`),
+# indexes is 24 floats computed from a node's own topology (`scg_core::structural_embedding`),
 # so there is no sentence-transformer in this system to fetch.
 
 set -euo pipefail

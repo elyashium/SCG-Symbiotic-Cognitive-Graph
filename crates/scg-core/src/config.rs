@@ -46,6 +46,110 @@ pub struct EngineConfig {
     pub max_diagnoses_per_node: u32,
     pub metabolism: MetabolismConfig,
     pub epistemic: EpistemicConfig,
+    pub memory: MemoryConfig,
+    pub agents: AgentConfig,
+}
+
+/// Where ingested chunks go, and how memory nodes find each other.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    /// Content similarity above which a chunk joins an existing memory node instead
+    /// of spawning a new one. This is the placement decision, and it is the one
+    /// number that decides whether "stored at the right place" means anything.
+    ///
+    /// Lower than [`EpistemicConfig::similarity_threshold`] on purpose, and the gap
+    /// is not a fudge: that threshold governs *inventing a claim* about two
+    /// entities, so the bar should hurt. This one governs where a paragraph is
+    /// filed. Being wrong costs a slightly less coherent cluster, and the cost of
+    /// being too strict is worse — every chunk becomes its own node, the index
+    /// degenerates into one entry per chunk, and clustering stops doing anything.
+    pub placement_threshold: f32,
+    /// Chunks one memory node will hold.
+    ///
+    /// Small, because a node's centroid is the mean of its chunks and a big node's
+    /// centroid means nothing in particular: it drifts to the average of everything
+    /// it swallowed, matches every query weakly, and matches none of them well.
+    /// Twelve keeps a node recognisably about one thing.
+    pub max_chunks_per_node: usize,
+    /// Content similarity above which the memory index proposes a `Related` edge
+    /// between two memory nodes. Retrieval can then expand one hop along it.
+    pub related_threshold: f32,
+    pub max_related_per_node: usize,
+    /// Memory nodes consulted per retrieval query.
+    pub retrieve_nodes: usize,
+    /// Chunks each consulted node returns.
+    pub chunks_per_node: usize,
+    /// How long a caller waits for one node's reply before giving up on it.
+    ///
+    /// A retrieval that hangs because one memory node is wedged behind a long
+    /// handler should return the other nodes' chunks late, not return nothing
+    /// forever. Short, because a node scoring a dozen vectors is microseconds of
+    /// work; anything near this bound means the node is busy, not slow.
+    pub retrieve_timeout: Duration,
+}
+
+/// Bounds on the agent loop. Every field here is a ceiling, not a target.
+///
+/// An agent that can spawn agents is a loop that can run forever and spend without
+/// limit, so the interesting content of this struct is entirely in what it forbids.
+/// Four independent bounds, because each catches a different runaway: breadth
+/// (`max_concurrent`, `max_children`), total spend (`max_total`,
+/// `max_inference_calls`), recursion (`max_depth`), and wall-clock (`deadline`).
+/// Any one of them alone has a hole the others cover.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub enabled: bool,
+    /// Agents executing at once, across the whole process.
+    ///
+    /// Two, matching the inference pool's default worker count. More agents than
+    /// workers does not finish work faster — it queues the same predictions behind
+    /// each other while multiplying the number of deadlines that can expire while
+    /// waiting.
+    pub max_concurrent: usize,
+    /// Agents this process will start, ever. A backstop against a spawn loop, set
+    /// far above any real task.
+    pub max_total: usize,
+    /// Recursion limit. Depth 0 is the agent a person asked for.
+    pub max_depth: u8,
+    /// Children one agent may spawn.
+    pub max_children: usize,
+    /// Wall-clock ceiling for one agent, including everything it waits on.
+    pub deadline: Duration,
+    /// Model calls one agent may make, across its whole run.
+    ///
+    /// The bound that matters most, because it is the one denominated in the
+    /// resource that is actually scarce.
+    pub max_inference_calls: u32,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        MemoryConfig {
+            enabled: true,
+            placement_threshold: 0.72,
+            max_chunks_per_node: 12,
+            related_threshold: 0.55,
+            max_related_per_node: 4,
+            retrieve_nodes: 4,
+            chunks_per_node: 3,
+            retrieve_timeout: Duration::from_millis(500),
+        }
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        AgentConfig {
+            enabled: true,
+            max_concurrent: 2,
+            max_total: 256,
+            max_depth: 2,
+            max_children: 3,
+            deadline: Duration::from_secs(90),
+            max_inference_calls: 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +204,8 @@ impl Default for EngineConfig {
             max_diagnoses_per_node: 64,
             metabolism: MetabolismConfig::default(),
             epistemic: EpistemicConfig::default(),
+            memory: MemoryConfig::default(),
+            agents: AgentConfig::default(),
         }
     }
 }
@@ -153,6 +259,16 @@ impl EngineConfig {
                 // 30s production interval would never fire during a run.
                 interval: std::time::Duration::from_millis(250),
                 ..EpistemicConfig::default()
+            },
+            agents: AgentConfig {
+                // Off. The fraud numbers must come from the graph reacting to
+                // topology change, and an agent is a *pull*: something outside the
+                // graph deciding to go and ask. Leaving agents enabled would let
+                // them consume inference-pool slots the nodes are queued for, so a
+                // latency figure would be measuring contention with a subsystem
+                // that is not being evaluated.
+                enabled: false,
+                ..AgentConfig::default()
             },
             ..EngineConfig::default()
         }

@@ -73,11 +73,43 @@ pub struct CognitiveNode {
     diagnoses: u32,
     gate_capped: bool,
 
+    /// Non-empty only on [`EntityType::Memory`]. Held inline rather than behind an
+    /// `Option` because `Vec::new()` does not allocate, so an entity node pays two
+    /// null pointers for it and no branch.
+    mem: Memory,
+
     inbox: mpsc::UnboundedReceiver<Message>,
     registry: Arc<GraphRegistry>,
     scorer: Arc<dyn Scorer>,
     embeddings: mpsc::UnboundedSender<PendingEmbedding>,
+    /// Push-only. A node discloses its own centroid to the memory index the same
+    /// way it discloses a structural fingerprint to the reorganizer, and for the
+    /// same reason: this is a `Sender`, not an index handle, so there is no method
+    /// reachable from in here that could query where another node's chunks went.
+    memory: mpsc::UnboundedSender<MemoryDisclosure>,
     cfg: Arc<EngineConfig>,
+}
+
+/// Text held by a memory node. Empty for every other entity type.
+///
+/// This is the "compute and memory in one place" claim made literal: the chunks and
+/// the code that scores them against a query are inside the same task, so retrieval
+/// is a method call on owned data and no index anywhere holds a second copy.
+struct Memory {
+    chunks: Vec<MemoryChunk>,
+    /// Mean of `chunks`' vectors, L2-normalized. Recomputed on every write rather
+    /// than updated incrementally, because a running mean drifts as chunks are
+    /// rejected and the drift is invisible.
+    centroid: Vec<f32>,
+}
+
+impl Memory {
+    fn new() -> Self {
+        Memory {
+            chunks: Vec::new(),
+            centroid: Vec::new(),
+        }
+    }
 }
 
 impl CognitiveNode {
@@ -89,6 +121,7 @@ impl CognitiveNode {
         registry: Arc<GraphRegistry>,
         scorer: Arc<dyn Scorer>,
         embeddings: mpsc::UnboundedSender<PendingEmbedding>,
+        memory: mpsc::UnboundedSender<MemoryDisclosure>,
         cfg: Arc<EngineConfig>,
     ) -> Self {
         let now = Instant::now();
@@ -110,10 +143,12 @@ impl CognitiveNode {
             audit_dropped: 0,
             diagnoses: 0,
             gate_capped: false,
+            mem: Memory::new(),
             inbox,
             registry,
             scorer,
             embeddings,
+            memory,
             cfg,
         }
     }
@@ -158,6 +193,17 @@ impl CognitiveNode {
                         self.abandon_queued();
                         return;
                     }
+                }
+                Message::StoreChunk { chunk, reply } => {
+                    let result = self.store_chunk(*chunk);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                    self.registry.message_handled();
+                }
+                Message::Retrieve { query, reply } => {
+                    let _ = reply.send(self.retrieve(&query));
+                    self.registry.message_handled();
                 }
             }
         }
@@ -303,6 +349,48 @@ impl CognitiveNode {
                         });
                     }
                 }
+                self.touch();
+            }
+
+            Event::RelatedChunkDetected {
+                neighbor,
+                similarity,
+            } => {
+                // The content-similarity counterpart of `ImplicitEdgeDetected`, and
+                // deliberately *not* `gate_eligible`. Two paragraphs resembling each
+                // other says nothing about fraud, so learning that must not spend a
+                // scoring call — otherwise ingesting a document would drive the
+                // fraud scorer once per chunk, which is both wrong and expensive.
+                let already = self.edges.iter().any(|e| &e.target == neighbor);
+                let related_count = self.edges.iter().filter(|e| e.is_related()).count();
+                if self.node_type != EntityType::Memory {
+                    note = Some("related edge refused: not a memory node".into());
+                } else if already {
+                    note = Some("related edge suppressed: already connected".into());
+                } else if related_count >= self.cfg.memory.max_related_per_node {
+                    note = Some(format!(
+                        "related edge suppressed: at cap ({related_count})"
+                    ));
+                } else {
+                    self.edges
+                        .push(Edge::related(neighbor.clone(), *similarity));
+                    structural_change = true;
+                    // No `neighbor_beliefs` entry. That map is the node's cached
+                    // model of who around it looks suspicious, and a memory node's
+                    // content neighbour is not a party to anything — seeding it at
+                    // 0.0 would put a document paragraph into the fraud context of
+                    // every node that later inspects this one.
+                    note = Some(format!("related to {neighbor} at {similarity:.3}"));
+                }
+                self.touch();
+            }
+
+            Event::ChunkStored { chunk_id, doc, .. } => {
+                // Normally constructed by `store_chunk` as its own audit trigger
+                // rather than delivered. Arriving as a message means something
+                // outside claimed a chunk was written; that is a notification about
+                // storage, and storage does not move belief.
+                note = Some(format!("noted chunk {chunk_id} of {doc}"));
                 self.touch();
             }
 
@@ -571,6 +659,13 @@ impl CognitiveNode {
                 EntityType::Ip => f.ips += 1,
                 EntityType::Card => f.cards += 1,
                 EntityType::Transaction => f.transactions += 1,
+                // Counted toward nothing, on purpose. Fan-in is a fraud signal —
+                // "how many distinct users share this device" — and a paragraph of
+                // ingested text linked to a node is not that. Giving `FanIn` a
+                // sixth counter would feed it into `structural_embedding` and
+                // `local_pressure`, so a well-documented merchant would look
+                // busier than an undocumented one.
+                EntityType::Memory => {}
             }
         }
         f
@@ -636,6 +731,16 @@ impl CognitiveNode {
         if !self.cfg.epistemic.enabled {
             return;
         }
+        // Belt and braces with the filter in `epistemic::run`. A memory node's
+        // structural fingerprint is nearly identical to every other memory node's —
+        // same type, same edge shape, same degree — so a sweep over them scores ~1.0
+        // everywhere and burns each node's whole implicit-edge budget on links that
+        // carry no information. Not reporting one at all is the stronger guarantee:
+        // it cannot be undone by someone relaxing a filter downstream. Content
+        // similarity is answered by `memory::MemoryIndex` over a different vector.
+        if self.node_type == EntityType::Memory {
+            return;
+        }
         let vector = structural_embedding(
             self.node_type,
             &self.edges,
@@ -654,6 +759,196 @@ impl CognitiveNode {
 
     fn touch(&mut self) {
         self.last_touched = Instant::now();
+    }
+
+    /// Take custody of a chunk of text.
+    ///
+    /// Every refusal is a `Rejected` carrying a reason, and both outcomes are
+    /// audited. Nothing here can panic on the contents: a chunk is external input by
+    /// the time it arrives, and a panic in this handler would take the actor down and
+    /// abandon every message queued behind it — including the in-flight accounting
+    /// that `quiesce` depends on.
+    fn store_chunk(&mut self, chunk: MemoryChunk) -> StoreResult {
+        let chunk_id = chunk.id.clone();
+        let doc = chunk.doc.clone();
+        let ordinal = chunk.ordinal;
+        let chars = chunk.chars();
+        let held = self.mem.chunks.len();
+        let cap = self.cfg.memory.max_chunks_per_node.max(1);
+
+        // Validation is separated from the write so no closure has to borrow `self`
+        // across the mutation. Every branch produces a sentence a reader can act on.
+        let refusal: Option<String> = if self.node_type != EntityType::Memory {
+            // Storing text on a `User` would put its chunks into retrieval results
+            // and its fraud belief into a document answer. The two subsystems share
+            // a graph, not a node.
+            Some(format!(
+                "{} is not a memory node",
+                self.node_type.as_str()
+            ))
+        } else if chunk.text.is_empty() {
+            Some("chunk has no text".into())
+        } else if chunk.vector.is_empty() {
+            Some("chunk arrived without an embedding".into())
+        } else if self.mem.chunks.iter().any(|c| c.id == chunk.id) {
+            // Re-ingesting a document reports that it was already here rather than
+            // doubling the corpus. A duplicate dilutes the centroid with a copy of
+            // itself, which lowers every similarity score measured against it.
+            Some("duplicate chunk id".into())
+        } else if let Some(first) = self.mem.chunks.first() {
+            if first.vector.len() == chunk.vector.len() {
+                None
+            } else {
+                Some(format!(
+                    "embedding is {} wide, this node holds {} wide",
+                    chunk.vector.len(),
+                    first.vector.len()
+                ))
+            }
+        } else {
+            None
+        };
+
+        let refusal = refusal.or_else(|| {
+            (held >= cap).then(|| format!("node is full at {held} chunks"))
+        });
+
+        let outcome = match refusal {
+            Some(reason) => StoreResult::Rejected {
+                node_id: self.id.clone(),
+                chunk_id: chunk_id.clone(),
+                reason,
+            },
+            None => {
+                self.mem.chunks.push(chunk);
+                self.recompute_centroid();
+                self.touch();
+                StoreResult::Stored {
+                    node_id: self.id.clone(),
+                    chunk_id: chunk_id.clone(),
+                    chunks_in_node: self.mem.chunks.len(),
+                }
+            }
+        };
+
+        // Disclosed on refusal as well as on success. The index elected this node
+        // because of the count it last heard; if that was stale, the refusal is the
+        // only opportunity to correct it — and without the correction, placement
+        // re-elects this node for every subsequent chunk and every one is refused.
+        if self.node_type == EntityType::Memory {
+            self.disclose_memory();
+        }
+
+        let note = match &outcome {
+            StoreResult::Stored { chunks_in_node, .. } => {
+                format!("stored {chunk_id}; now holding {chunks_in_node}")
+            }
+            StoreResult::Rejected { reason, .. } => format!("rejected {chunk_id}: {reason}"),
+        };
+
+        self.append_audit(AuditEntry {
+            seq: self.audit_seq,
+            node: self.id.clone(),
+            timestamp: Utc::now(),
+            trigger: Event::ChunkStored {
+                chunk_id: chunk_id.clone(),
+                doc,
+                ordinal,
+                chars,
+            },
+            // A write has no neighbourhood bearing on it, and inventing one would put
+            // fraud context into a document's audit trail.
+            neighbor_context: Vec::new(),
+            gate: GateRecord {
+                local_pressure: 0.0,
+                threshold: self.cfg.diagnose_pressure_threshold,
+                opened: false,
+                reason: "chunk stored; memory writes do not open the scoring gate".into(),
+            },
+            inference: None,
+            confidence_before: self.confidence,
+            confidence_after: self.confidence,
+            note: Some(note),
+        });
+
+        outcome
+    }
+
+    /// Score this node's own chunks against a query and return the best few.
+    ///
+    /// This is the "compute where the data is" claim at its most literal: the cosine
+    /// runs in the task that owns the text, so the only thing that ever leaves is the
+    /// handful of chunks that matched. No index holds a second copy of the corpus,
+    /// and there is no central retriever to scan it.
+    fn retrieve(&self, query: &ChunkQuery) -> Vec<RetrievedChunk> {
+        if self.node_type != EntityType::Memory || self.mem.chunks.is_empty() {
+            return Vec::new();
+        }
+        let dim = self.mem.chunks[0].vector.len();
+        if query.vector.len() != dim {
+            // `cosine_similarity` returns 0.0 on a width mismatch, so answering would
+            // be a list of chunks all claiming zero relevance — indistinguishable
+            // from a genuinely irrelevant corpus. Counted where it can be counted:
+            // `MemoryIndex::search` refuses a mismatched query before it reaches any
+            // node and increments `MemoryStats::dim_mismatches`.
+            return Vec::new();
+        }
+
+        let mut scored: Vec<RetrievedChunk> = self
+            .mem
+            .chunks
+            .iter()
+            .map(|c| RetrievedChunk {
+                node_id: self.id.clone(),
+                chunk_id: c.id.clone(),
+                doc: c.doc.clone(),
+                ordinal: c.ordinal,
+                text: c.text.clone(),
+                similarity: cosine_similarity(&query.vector, &c.vector),
+            })
+            // A chunk orthogonal or opposed to the query contributes nothing and
+            // would crowd out one that does, since the caller's fragment budget is
+            // fixed.
+            .filter(|r| r.similarity > 0.0)
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(query.k.clamp(1, 64));
+        scored
+    }
+
+    /// Mean of the held chunk vectors, recomputed from scratch.
+    ///
+    /// Not updated incrementally. A running mean drifts as chunks are rejected and
+    /// re-added, and the drift is invisible — the vector stays unit-length and
+    /// plausible while pointing somewhere nothing is.
+    fn recompute_centroid(&mut self) {
+        // One clone per chunk per write. Bounded by `max_chunks_per_node` (12), on a
+        // path that has already paid for an embedding, and it buys a single
+        // definition of "centroid" shared with the index that consumes it.
+        let vectors: Vec<Vec<f32>> = self.mem.chunks.iter().map(|c| c.vector.clone()).collect();
+        self.mem.centroid = crate::memory::centroid(&vectors);
+    }
+
+    /// Volunteer this node's centroid to the memory index. Push, never pull.
+    fn disclose_memory(&self) {
+        let mut docs: Vec<String> = self.mem.chunks.iter().map(|c| c.doc.clone()).collect();
+        docs.sort();
+        docs.dedup();
+        // A send failure means the index task is gone — during shutdown, or because
+        // memory is disabled. The node keeps its text either way; it just stops
+        // being findable, which is the honest consequence and not a reason to fail
+        // the write.
+        let _ = self.memory.send(MemoryDisclosure {
+            node_id: self.id.clone(),
+            centroid: self.mem.centroid.clone(),
+            chunks: self.mem.chunks.len(),
+            docs,
+        });
     }
 
     /// The single place `confidence` is written.
@@ -721,6 +1016,7 @@ impl CognitiveNode {
                 Vec::new()
             },
             audit_dropped: self.audit_dropped,
+            chunks: self.mem.chunks.iter().map(|c| c.view()).collect(),
         }
     }
 
@@ -739,6 +1035,16 @@ impl CognitiveNode {
                 }),
             );
         }
+        // A departing memory node discloses an empty centroid, which the index
+        // treats as a removal. This is how the index learns about a prune without
+        // anything reaching into a node — and it has to be learned: an index entry
+        // pointing at a dead mailbox keeps winning placements, and every chunk
+        // routed there is refused, so ingestion appears to lose text at random.
+        if self.node_type == EntityType::Memory {
+            self.mem.chunks.clear();
+            self.mem.centroid.clear();
+            self.disclose_memory();
+        }
         self.registry.emit(ObservabilityEvent::NodePruned {
             id: self.id.clone(),
             reason: reason.to_string(),
@@ -752,12 +1058,14 @@ impl CognitiveNode {
 
 /// Spawn a node actor and register its mailbox. Returns false if a node with
 /// this id already exists.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_node(
     id: NodeId,
     node_type: EntityType,
     registry: Arc<GraphRegistry>,
     scorer: Arc<dyn Scorer>,
     embeddings: mpsc::UnboundedSender<PendingEmbedding>,
+    memory: mpsc::UnboundedSender<MemoryDisclosure>,
     cfg: Arc<EngineConfig>,
 ) -> bool {
     if registry.contains(&id) {
@@ -769,7 +1077,7 @@ pub(crate) fn spawn_node(
         id: id.clone(),
         entity_type: node_type,
     });
-    let node = CognitiveNode::new(id, node_type, rx, registry, scorer, embeddings, cfg);
+    let node = CognitiveNode::new(id, node_type, rx, registry, scorer, embeddings, memory, cfg);
     tokio::spawn(node.live());
     true
 }

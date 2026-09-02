@@ -21,7 +21,7 @@ cargo run --release -p scg-eval --features llama -- --scorer 'llama:models/<file
 ```
 
 **There is no embedding model to download.** The structural fingerprint the epistemic
-reorganizer indexes is 22 floats computed in-process from a node's own topology
+reorganizer indexes is 24 floats computed in-process from a node's own topology
 (`scg_core::structural_embedding`): a one-hot entity type, a normalised edge-kind
 histogram, degree, the shared-infrastructure ratio, hard-signal count, four fan-in terms,
 implicit-edge count, age, and mean edge weight. **Confidence is not one of the inputs** —

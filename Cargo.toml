@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/scg-cli",
     "crates/scg-core",
     "crates/scg-eval",
     "crates/scg-inference",
+    "crates/scg-ingest",
     "crates/scg-server",
 ]
 
@@ -41,6 +43,7 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 
 scg-core = { path = "crates/scg-core" }
 scg-inference = { path = "crates/scg-inference" }
+scg-ingest = { path = "crates/scg-ingest" }
 
 # Optional backends, both off by default. `llama-cpp-2` builds llama.cpp from
 # source, which needs CMake and a C++ toolchain; `cargo build --workspace` has to
@@ -48,7 +51,7 @@ scg-inference = { path = "crates/scg-inference" }
 # built at all. Both are one `--features` flag away.
 #
 # There is deliberately no approximate-nearest-neighbour crate here. The epistemic
-# reorganizer runs an exact cosine scan over 22-dimensional fingerprints, which is
+# reorganizer runs an exact cosine scan over 24-dimensional fingerprints, which is
 # the right algorithm at this scale — an ANN index would trade recall for speed the
 # graph does not need, and adding a dependency no measured number depends on is
 # scope, not engineering. `scg_core::epistemic::VectorIndex` is the seam if that

@@ -8,7 +8,7 @@ SCG is a defense-only prototype for detecting synthetic fraud and abuse rings. I
 
 ## Status
 
-**Nothing in this repository has been compiled or run yet.** All four crates and the
+**Nothing in this repository has been compiled or run yet.** All six crates and the
 dashboard are written; no `cargo build`, no `cargo test`, and no `npm install` has happened.
 Consequently there is no precision, recall, latency, or cost figure anywhere in this repo,
 and there should not be one until `scg-eval` has produced it. See
@@ -43,14 +43,20 @@ There is no central loop that repeatedly asks “which nodes should I score now?
 
 | Path | Role |
 | --- | --- |
-| [`crates/scg-core`](crates/scg-core) | Actor engine, event protocol, local rule scorer, audit log, metabolism, and epistemic-reorganization interface. No model loading or network I/O. |
+| [`crates/scg-cli`](crates/scg-cli) | The runnable application: a shell over a live graph. Ingest documents, ask questions that spawn bounded agents, deliver hard signals, read any node's audit trail. Runs with no model installed. |
+| [`crates/scg-core`](crates/scg-core) | Actor engine, event protocol, local rule scorer, audit log, metabolism, epistemic-reorganization interface, memory nodes, and the bounded agent supervisor. No model loading or network I/O. |
+| [`crates/scg-ingest`](crates/scg-ingest) | Document ingestion: a chunker that degrades in recorded steps (paragraph → sentence → word → hard cut), and placement that lets each memory node decide what it holds. Depends on `scg-core` alone — it does not know which backend produced its vectors. |
 | [`crates/scg-eval`](crates/scg-eval) | Synthetic labelled dataset generation and held-out evaluation harness. Every number reported about SCG comes from here. |
-| [`crates/scg-inference`](crates/scg-inference) | In-process model worker pool on dedicated OS threads, prompt construction, and a total parser that resolves unusable output to `NeedsHumanReview`. Model backends are behind features and off by default. |
+| [`crates/scg-inference`](crates/scg-inference) | Model worker pool on dedicated OS threads, prompt construction, and a total parser that resolves unusable output to `NeedsHumanReview`. The local-model-server backend is plain HTTP over `std::net` and is always compiled in; in-process GGUF and HTTPS are behind features and off by default. |
 | [`crates/scg-server`](crates/scg-server) | Axum HTTP/WebSocket boundary. Holds no node state: every read is an `Inspect` message the node answers itself. |
 | [`frontend`](frontend) | Vite/React dashboard using `vis-network` as an imperative live graph. Stream-driven; no polling. |
 | [`docs`](docs) | Architecture, evaluation protocol, build plan, demo runbook, and current status. |
 | [`examples/scenarios`](examples/scenarios) | Small labelled demonstration fixtures only. |
-| [`models`](models) | Local model download location; weights are Git-ignored. There is no embedding model — the structural fingerprint the reorganizer indexes is 22 floats computed in-process from a node's own topology. |
+| [`models`](models) | Local model download location; weights are Git-ignored. The structural fingerprint the reorganizer indexes is 24 floats computed in-process from a node's own topology — that one never needs a model. Document retrieval is a separate vector space and defaults to in-process hashing. |
+
+[BUILD.md](BUILD.md) is the build and run guide, in four tiers by what your machine has
+installed. Tier 1 — `cargo build --workspace && cargo run -p scg-cli` — needs no CMake, no
+C++ toolchain, and no model.
 
 ## How detection works
 

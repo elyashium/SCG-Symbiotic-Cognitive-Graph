@@ -8,7 +8,7 @@
 //! guard. There is nothing here to mutate.
 
 use crate::event::{Message, ObservabilityEvent};
-use crate::types::{EntityType, NodeId, NodeSnapshot};
+use crate::types::{ChunkQuery, EntityType, NodeId, NodeSnapshot, RetrievedChunk};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -265,6 +265,82 @@ impl GraphRegistry {
                 if let Ok(Ok(snap)) = tokio::time::timeout(Duration::from_secs(10), rx).await {
                     out.push(*snap);
                 }
+            }
+        }
+        out
+    }
+
+    /// Ask one memory node which of its own chunks match a query.
+    ///
+    /// Callers outside the graph only, same rule as [`inspect`](Self::inspect). The
+    /// node does the comparison and returns text it owns; nothing here holds a copy
+    /// of the corpus, which is the point.
+    ///
+    /// An empty vector means "this node had nothing to offer" and is not
+    /// distinguished from "this node is gone" or "this node did not answer in time".
+    /// The caller is assembling context out of whatever came back, and all three
+    /// cases contribute the same thing to that: nothing.
+    pub async fn retrieve(
+        &self,
+        id: &str,
+        query: ChunkQuery,
+        timeout: Duration,
+    ) -> Vec<RetrievedChunk> {
+        let (tx, rx) = oneshot::channel();
+        if !self.send(
+            id,
+            Message::Retrieve {
+                query: Box::new(query),
+                reply: tx,
+            },
+        ) {
+            return Vec::new();
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(chunks)) => chunks,
+            Ok(Err(_)) | Err(_) => Vec::new(),
+        }
+    }
+
+    /// Query several memory nodes at once.
+    ///
+    /// Same shape as [`inspect_all`](Self::inspect_all) and for the same reason: all
+    /// the queries go out before any reply is awaited, so the nodes score their
+    /// chunks concurrently. Awaiting each in turn would multiply one slow node's
+    /// `timeout` by the number of nodes consulted, turning a bounded wait into a
+    /// bounded-per-node wait — which is how a 500ms budget becomes two seconds.
+    ///
+    /// Results are flattened and left in per-node reply order; ranking is the
+    /// caller's job, because only the caller knows what it is ranking for.
+    pub async fn retrieve_many(
+        &self,
+        ids: &[NodeId],
+        query: ChunkQuery,
+        timeout: Duration,
+    ) -> Vec<RetrievedChunk> {
+        let mut pending = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (tx, rx) = oneshot::channel();
+            if self.send(
+                id,
+                Message::Retrieve {
+                    query: Box::new(query.clone()),
+                    reply: tx,
+                },
+            ) {
+                pending.push(rx);
+            }
+        }
+        // One deadline for the whole fan-out, not one per node.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut out = Vec::new();
+        for rx in pending {
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(chunks)) => out.extend(chunks),
+                Ok(Err(_)) => {}
+                // Past the shared deadline. Everything still outstanding is also past
+                // it, so stop rather than awaiting each remaining node for zero time.
+                Err(_) => break,
             }
         }
         out

@@ -719,6 +719,9 @@ mod tests {
             age_secs: 0.0,
             audit: Vec::new(),
             audit_dropped: 0,
+            // Fraud snapshots never carry stored text. Every node the eval harness
+            // scores is an entity, and `Memory` is excluded from scoring entirely.
+            chunks: Vec::new(),
         }
     }
 

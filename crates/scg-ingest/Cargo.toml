@@ -1,0 +1,23 @@
+[package]
+name = "scg-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Document ingestion for SCG: chunk, embed, and let the graph decide where each piece is filed."
+
+[dependencies]
+# `scg-core` and nothing else that is load-bearing. Ingestion is chunking plus a
+# `TextEmbedder` plus `Graph::store_chunk`, and the embedder is a trait object handed
+# in by the caller — so this crate does not depend on `scg-inference` and does not care
+# which backend produced the vectors. That is what lets the whole write path be tested
+# in milliseconds against `HashingEmbedder`, with no server and no model file.
+scg-core = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Only the tests implement `TextEmbedder`, and only to stand in for a backend that
+# fails — the crate itself takes the trait as a parameter and never implements it.
+async-trait = { workspace = true }

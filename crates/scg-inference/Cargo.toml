@@ -7,20 +7,29 @@ license.workspace = true
 description = "Model-backed scorers for SCG. Blocking inference on dedicated OS threads; unusable output resolves to NeedsHumanReview."
 
 [features]
-# Nothing model-related by default, and that is a deliberate default rather than
-# laziness. `llama-cpp-2` compiles llama.cpp from source, so it needs CMake and a
-# C++ toolchain; a workspace that cannot be built without them is a workspace most
-# people cannot build. The stub runtime is enough to test the whole prompt → pool →
-# parse → outcome path, which is where the bugs actually live.
+# Nothing that needs a build toolchain by default, which is a deliberate default
+# rather than laziness: `llama-cpp-2` compiles llama.cpp from source and needs CMake
+# plus a C++ compiler, and `reqwest`'s TLS stack needs a C compiler for rustls's
+# crypto provider. A workspace that cannot be built without them is a workspace most
+# people cannot build.
+#
+# That does *not* mean there is no model in a default build. The `ollama` module is a
+# plain-HTTP backend over `std::net`, unconditional and dependency-free, because a
+# local model server listens on `http://127.0.0.1` and there is no TLS to do on
+# loopback. It is not behind a flag precisely because it adds nothing a flag could
+# save you from. `runtime::StubRuntime` covers the whole prompt → pool → parse →
+# outcome path with no server at all, which is where the plumbing bugs live.
 default = []
 
 # In-process GGUF inference. Requires CMake + a C++ compiler and a model file
 # under `models/`; see `scripts/fetch-models.sh`.
 llama = ["dep:llama-cpp-2"]
 
-# HTTP model backend, used for the local-vs-API comparison. Runs on the same
-# worker pool through the same `ModelRuntime` trait, so both sides of that
-# comparison go through one code path rather than two.
+# HTTPS model backend, used for the local-vs-hosted comparison against a provider that
+# is not on loopback. Runs on the same worker pool through the same `ModelRuntime`
+# trait, and shares one request builder and response reader with the plain-HTTP backend
+# (`openai.rs`), so both sides of that comparison go through one code path rather than
+# two that can drift.
 api = ["dep:reqwest"]
 
 [dependencies]

@@ -1,0 +1,21 @@
+[package]
+name = "scg-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Interactive shell over a live SCG graph: ingest documents, ask questions, deliver signals, inspect audit trails."
+
+[[bin]]
+name = "scg"
+path = "src/main.rs"
+
+[dependencies]
+scg-core = { workspace = true }
+scg-inference = { workspace = true }
+scg-ingest = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -27,23 +27,46 @@
 //! device and *disclosed* in the message it pushes to its users. That is a real
 //! constraint that shapes the detection strategy rather than an inconvenience
 //! worked around; see [`types::NeighborDisclosure`].
+//!
+//! ## Documents, and the agents that read them
+//!
+//! The same rule covers the parts that are not fraud detection. Ingested text lives
+//! in [`EntityType::Memory`] nodes that score their own chunks against a query and
+//! return the best few — so the corpus is never copied into a central index, and
+//! [`memory::MemoryIndex`] holds only centroids and node ids. [`agent`] is a bounded
+//! reasoning loop that reads the graph through `Inspect` and `Retrieve` and writes
+//! nothing back; its mailboxes are deliberately kept out of
+//! [`registry::GraphRegistry`] so that a node cannot spawn or address one.
 
+pub mod agent;
 pub mod audit;
 pub mod config;
+pub mod embed;
 pub mod epistemic;
 pub mod event;
 pub mod graph;
+pub mod memory;
 pub mod metabolism;
 pub mod node;
+pub mod reason;
 pub mod registry;
 pub mod scorer;
 pub mod types;
 
+pub use agent::{
+    AgentHandle, AgentId, AgentOutcome, AgentReport, AgentRequest, AgentStats, Bound, LiveAgent,
+};
 pub use audit::{AuditEntry, GateRecord, InferenceRecord};
-pub use config::{EngineConfig, EpistemicConfig, MetabolismConfig};
+pub use config::{AgentConfig, EngineConfig, EpistemicConfig, MemoryConfig, MetabolismConfig};
+pub use embed::{Embedding, HashingEmbedder, TextEmbedder, DEFAULT_EMBED_DIM};
 pub use epistemic::{BruteForceIndex, VectorIndex};
 pub use event::{Event, Message, ObservabilityEvent};
 pub use graph::{Engine, Graph};
+pub use memory::{MemoryIndex, MemoryStats, Placement};
+pub use reason::{
+    AlwaysReviewReasoner, ContextFragment, ExtractiveReasoner, Reasoner, ReasoningOutcome,
+    ReasoningTask, MAX_FRAGMENTS,
+};
 pub use registry::{GraphRegistry, QuiesceResult, RegistryStats};
 pub use scorer::{
     aggregates_users, bound_uncorroborated, fan_in_suspicion, is_corroborated, local_pressure,
@@ -51,9 +74,10 @@ pub use scorer::{
     UNCORROBORATED_CEILING,
 };
 pub use types::{
-    clamp01, cosine_similarity, structural_embedding, Edge, EdgeType, EntityType, FanIn,
-    HardSignalKind, InferenceOutcome, NeighborDisclosure, NeighborRef, NodeId, NodeSnapshot,
-    PendingEmbedding, ScoringContext, EMBED_DIM,
+    clamp01, clip_chars, cosine_similarity, structural_embedding, ChunkQuery, Edge, EdgeType,
+    EntityType, FanIn, HardSignalKind, InferenceOutcome, MemoryChunk, MemoryDisclosure,
+    NeighborDisclosure, NeighborRef, NodeId, NodeSnapshot, PendingEmbedding, RetrievedChunk,
+    ScoringContext, StoreResult, StoredChunk, EMBED_DIM, MAX_CHUNK_CHARS,
 };
 
 #[cfg(test)]

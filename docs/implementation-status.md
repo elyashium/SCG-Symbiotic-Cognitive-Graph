@@ -1,6 +1,6 @@
 # Implementation status
 
-Last updated 2026-09-01.
+Last updated 2026-09-02.
 
 ## The one thing to read first
 
@@ -16,14 +16,22 @@ boundary was checked against its definition, borrows and drop-check were reasone
 by hand, and the axum 0.8 extractor and route-syntax changes were applied deliberately —
 but hand-checking is not a compiler and should not be reported as one.
 
-The first five commands, in order:
+The first commands, in order:
 
 ```bash
 cargo build --workspace
 cargo test -p scg-core
 cargo test -p scg-inference
+cargo test -p scg-ingest
 cargo test -p scg-eval
 cargo test -p scg-server
+cargo test -p scg-cli
+```
+
+Then the one that makes it an application:
+
+```bash
+cargo run -p scg-cli
 ```
 
 Then the one that produces the deliverable:
@@ -55,6 +63,13 @@ Three known compile-time exposures, all stated rather than discovered later:
   `Cargo.lock` is committed for that reason. Tightening the manifest to a patch version
   guessed before the first build would look like provenance without being it.
 
+`crates/scg-ingest` and `crates/scg-cli` add no gated code and no toolchain requirement:
+both are fully typechecked by `cargo build --workspace`, and `scg-cli`'s defaults
+(`--scorer rules --reasoner extractive --embedder hash`) reach a working application with
+no model, no CMake, and no network. The plain-HTTP model backend that `--reasoner
+ollama:<model>` uses is also unconditional — it is `std::net`, so there is no dependency a
+feature flag could spare anyone. See [`BUILD.md`](../BUILD.md).
+
 ## Written, against the build order
 
 The plan's build order was followed, and code exists for every step.
@@ -75,6 +90,66 @@ complete until the measurement exists: step 2 closes when `scg-eval` has run aga
 genuine held-out split, and step 3 closes when the identical harness has been re-run
 against `ModelScorer` and both columns come from the same code path.
 
+## Written, beyond the build order
+
+The plan's eight steps are the fraud detector. Four things were added after them, for a
+runnable application that ingests documents, files them where they belong, and answers
+questions using a small language model. Each had to earn its place against the locality
+constraint rather than being exempted from it.
+
+| what | where | how it stays inside the constraint |
+| --- | --- | --- |
+| document ingestion | `crates/scg-ingest` | the chunker degrades in *recorded* steps (paragraph → sentence → word → hard cut) and never silently truncates; placement is a `StoreChunk` message and the receiving node decides whether to accept it |
+| memory nodes | `crates/scg-core/src/memory.rs` | `MemoryIndex` holds one centroid per node and nothing else. The chunks live inside the node. The index knows where to ask, not what is there, and a node that refuses says so |
+| bounded agents | `crates/scg-core/src/agent.rs` | an agent reads only through `Inspect` and `Retrieve`, writes nothing back, and is capped on depth (2), children (3), wall-clock (90 s), and inference calls (8) |
+| the runtime | `crates/scg-cli` | a shell over a live engine — `ingest`, `ask`, `signal`, `link`, `trace`, `node`, `stats` — that settles the graph between commands rather than reading it mid-cascade |
+
+An agent is the one thing in this system that *pulls*. It is allowed to exist because a
+person asked a question, and it is kept structurally incapable of becoming the orchestrator
+the whole design argues against: it cannot enumerate the graph, it cannot subscribe to
+topology change, and every budget above is checked before a child is spawned rather than
+after.
+
+`scg-inference` grew two further uses for a model alongside scoring, sharing the same
+worker pool because there is one memory ceiling on a machine and two pools each sized
+"small" are together sized large: `reasoner.rs` answers a question from retrieved text, and
+`embedder.rs` turns a chunk into a vector. `openai.rs` is the wire shape both HTTP backends
+share — one request builder and one response reader, so the two columns of the local-vs-
+hosted comparison cannot differ by which parser was more forgiving. `http.rs` and
+`ollama.rs` are the transport: an HTTP/1.1 client over `std::net::TcpStream`, plain
+`http://` only, compiled unconditionally. That is what makes a small language model
+reachable on a machine with no C toolchain, and it is the reason `--reasoner ollama:<model>`
+is a runtime flag rather than a feature.
+
+**None of this half is measured either.** `scg-eval` scores the fraud detector against a
+labelled split; there is no equivalent harness for chunking, placement, or retrieval
+quality, and no claim about any of them is made anywhere in this repository. The chunker
+and the placement rules have unit tests that pin their invariants — a chunk never exceeds
+its cap, a rejected placement leaves the index untouched — which is a different and much
+weaker thing than knowing the retrieval is any good.
+
+## Test census
+
+284 test functions exist. **None has ever been run.** The count is reproducible:
+
+```bash
+grep -rE '^[[:space:]]*#\[(test|tokio::test)\]' crates/*/src | wc -l
+```
+
+| crate | tests | where they are |
+| --- | --- | --- |
+| `scg-core` | 89 | `tests.rs` 36, `agent.rs` 24, `memory.rs` 12, `embed.rs` 11, `reason.rs` 6 |
+| `scg-inference` | 119 | 109 of them in the default build; `llama.rs` (5) and `api.rs` (5) need their features |
+| `scg-ingest` | 36 | `chunk.rs` 24, `lib.rs` 12 |
+| `scg-cli` | 25 | `command.rs` 15, `exec.rs` 5, `main.rs` 5 |
+| `scg-eval` | 11 | all in `metrics.rs` |
+| `scg-server` | 4 | `scenarios.rs` 3, `ws.rs` 1 |
+
+A test count is not coverage and is certainly not a passing suite. It is here because the
+two smallest numbers in the column are the honest part: `scg-eval` produces the judged
+deliverable and has tests in one file of four, and `scg-server`'s routes and handlers have
+neither tests nor a read-through.
+
 ## What hand-verification has found
 
 Reading is not compiling, but it is not nothing either. A file-by-file pass over `scg-core`,
@@ -84,6 +159,12 @@ All three code defects would have compiled and passed the existing tests, and no
 observable in a **default** `scg-eval` run — the honest version of this section says so rather
 than implying the pass rescued numbers that do not yet exist. `scg-server` has **not** had this
 pass: its routes and handlers are still unread, and so is `frontend/`.
+
+Neither have the modules written afterwards. `scg-core/src/{agent,memory,embed,reason}.rs`,
+all of `scg-ingest`, all of `scg-cli`, and `scg-inference`'s `{http,openai,ollama,reasoner,
+embedder}.rs` postdate the pass. Their invariants were reasoned through and pinned with
+tests as they were written, which is what the pass did retroactively for the older files,
+but a second reader has not been over them and this document should not imply one has.
 
 ### `scg-core`, where the concurrency invariants live
 
@@ -183,11 +264,11 @@ double-count. The comment now says which path is separate and why it has to be.
 
 ### `scg-eval`, where constraint 4 lives, and where there were no tests
 
-This is the crate that produces the judged deliverable, and it had **zero tests**. Eighty
-exist in the workspace — 36 in `scg-core`, 40 in `scg-inference`, 4 in `scg-server` — and none
-of them was in the crate whose output is the thing anybody will read. That is a larger gap
-than `api.rs` was: `metrics.rs` is where "no fabricated or cherry-picked numbers" stops being
-a policy and becomes arithmetic.
+This is the crate that produces the judged deliverable, and at the time of the pass it had
+**zero tests**. Eighty existed in the workspace, and none of them was in the crate whose
+output is the thing anybody will read. That is a larger gap than `api.rs` was: `metrics.rs`
+is where "no fabricated or cherry-picked numbers" stops being a policy and becomes
+arithmetic.
 
 The pass found one defect there. In `ring_metrics`, the "a component needs at least two
 non-transaction nodes to be reported" filter was applied to the component count and the
@@ -265,6 +346,7 @@ the first place any of them should appear is in that report's output.
 
 | doc | what it is |
 | --- | --- |
+| [`BUILD.md`](../BUILD.md) | how to build and run it, in four tiers by what the machine already has. Tier 1 needs no CMake, no C++ toolchain, no model, and no network |
 | [`architecture.md`](architecture.md) | actor boundaries, the locality constraint, and why the reorganizer cannot mutate a node |
 | [`build-plan.md`](build-plan.md) | dependency order, and the explicit do-not-add list |
 | [`evaluation.md`](evaluation.md) | dataset design, split discipline, metrics, and the honest-comparison rules |
@@ -276,9 +358,13 @@ the first place any of them should appear is in that report's output.
 Not oversights, and not to be added without being asked:
 
 - No ANN crate. The `VectorIndex` trait is implemented by an exact-cosine
-  `BruteForceIndex` over 22-dimensional structural fingerprints. HNSW is the interface's
+  `BruteForceIndex` over 24-dimensional structural fingerprints. HNSW is the interface's
   reason for existing, but no approximate index ships, and the crate docs say so instead of
-  implying otherwise.
+  implying otherwise. Document retrieval is exact cosine too, over a separate
+  256-dimensional content space that defaults to in-process feature hashing; the two spaces
+  are never mixed, and memory nodes are excluded from the structural sweep because they are
+  behaviourally identical to each other and would fill their implicit-edge budgets with
+  links that carry nothing.
 - No Merkle or cryptographic audit chain, no ATP/resource economy, no distributed
   deployment, no Raft, no disk-backed WAL, no 3D visualization.
 - Single process, in memory. Process death loses the graph. That is an accepted tradeoff,
