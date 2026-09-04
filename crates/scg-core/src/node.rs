@@ -794,7 +794,12 @@ impl CognitiveNode {
             // Re-ingesting a document reports that it was already here rather than
             // doubling the corpus. A duplicate dilutes the centroid with a copy of
             // itself, which lowers every similarity score measured against it.
-            Some("duplicate chunk id".into())
+            //
+            // Worded from the constant because `Graph::store_chunk` matches on it to
+            // decide whether a refusal is worth retrying elsewhere. Changing the
+            // sentence here without changing it there would silently re-enable
+            // duplicate storage.
+            Some(crate::types::DUPLICATE_CHUNK_REASON.to_string())
         } else if let Some(first) = self.mem.chunks.first() {
             if first.vector.len() == chunk.vector.len() {
                 None

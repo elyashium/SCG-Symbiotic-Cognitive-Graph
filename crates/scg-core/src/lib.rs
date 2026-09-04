@@ -77,7 +77,7 @@ pub use types::{
     clamp01, clip_chars, cosine_similarity, structural_embedding, ChunkQuery, Edge, EdgeType,
     EntityType, FanIn, HardSignalKind, InferenceOutcome, MemoryChunk, MemoryDisclosure,
     NeighborDisclosure, NeighborRef, NodeId, NodeSnapshot, PendingEmbedding, RetrievedChunk,
-    ScoringContext, StoreResult, StoredChunk, EMBED_DIM, MAX_CHUNK_CHARS,
+    ScoringContext, StoreResult, StoredChunk, DUPLICATE_CHUNK_REASON, EMBED_DIM, MAX_CHUNK_CHARS,
 };
 
 #[cfg(test)]

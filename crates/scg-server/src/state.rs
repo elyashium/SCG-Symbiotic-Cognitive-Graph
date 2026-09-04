@@ -266,3 +266,199 @@ fn new_session(
         generation,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scg_core::{AlwaysReviewScorer, RuleScorer};
+
+    /// Sweeps off. These tests are about session lifecycle, and a background task
+    /// pruning or relinking mid-test would make a generation counter assertion depend
+    /// on timing.
+    fn quiet_cfg() -> EngineConfig {
+        let mut cfg = EngineConfig::default();
+        cfg.metabolism.enabled = false;
+        cfg.epistemic.enabled = false;
+        cfg
+    }
+
+    /// The `#[cfg]`-free subset of `main`'s ladder: `rules` and `always-review` need no
+    /// inference pool, so this suite runs with no model, no network, and no feature
+    /// flag. Every other spec fails, which is what the ordering test needs — a stand-in
+    /// for the real failure, a `--scorer llama:` pointed at a path that does not exist.
+    ///
+    /// `malformed` is deliberately *not* here. It is the backend `MalformedInput` pins,
+    /// and leaving it unbuildable is how the degradation scenario gets checked for
+    /// failing loudly instead of quietly running on the rule engine and reporting that
+    /// nothing degraded.
+    fn builder() -> ScorerBuilder {
+        Arc::new(|spec: &str| -> anyhow::Result<Arc<dyn Scorer>> {
+            match spec {
+                "rules" => Ok(Arc::new(RuleScorer::new())),
+                "always-review" => Ok(Arc::new(AlwaysReviewScorer::new("test backend"))),
+                other => anyhow::bail!("no such scorer `{other}`"),
+            }
+        })
+    }
+
+    fn state() -> AppState {
+        AppState::new(quiet_cfg(), "rules".into(), builder()).expect("rules always builds")
+    }
+
+    /// A typo'd model path is a 400, not a destroyed graph. `new_session` runs to
+    /// completion before the write lock is taken, so the failure happens while the
+    /// current session is still the only one anybody can reach.
+    #[tokio::test]
+    async fn a_scorer_that_will_not_build_leaves_the_running_graph_alone() {
+        let st = state();
+        let before = st.session().await;
+        before.engine.graph.link(
+            "u-0",
+            scg_core::EntityType::User,
+            "dev-0",
+            scg_core::EntityType::Device,
+            scg_core::EdgeType::UsedDevice,
+        );
+        before
+            .engine
+            .registry
+            .quiesce(Duration::from_millis(5), 6, Duration::from_secs(5))
+            .await;
+        let nodes_before = before.engine.registry.len();
+        assert_eq!(nodes_before, 2);
+
+        let err = st.reset(Some("nonexistent-backend"), None).await;
+        assert!(err.is_err(), "an unbuildable spec has to fail");
+
+        let after = st.session().await;
+        assert_eq!(
+            after.generation, before.generation,
+            "a failed build must not advance the generation"
+        );
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the session object itself must be untouched"
+        );
+        // The graph is not merely present, it is still answering — `inspect` is a
+        // message to a live node, so this fails if the node tasks were stopped.
+        assert_eq!(after.engine.registry.len(), nodes_before);
+        assert!(after.engine.registry.inspect("u-0", false).await.is_some());
+
+        after.engine.stop().await;
+    }
+
+    /// The old engine is stopped *after* the swap. A reader that grabs the `Arc` a
+    /// microsecond early gets a graph that still answers; stopping first would open a
+    /// window in which the only reachable graph is dead.
+    #[tokio::test]
+    async fn a_reset_advances_the_generation_and_hands_back_an_empty_live_graph() {
+        let st = state();
+        let first = st.session().await;
+        first.engine.graph.link(
+            "u-0",
+            scg_core::EntityType::User,
+            "card-0",
+            scg_core::EntityType::Card,
+            scg_core::EdgeType::UsedCard,
+        );
+        // After the link, not before: `hard_signal` is a message to an existing node
+        // and returns false for an id the graph has never seen.
+        assert!(first
+            .engine
+            .graph
+            .hard_signal("u-0", scg_core::HardSignalKind::Chargeback));
+        first
+            .engine
+            .registry
+            .quiesce(Duration::from_millis(5), 6, Duration::from_secs(5))
+            .await;
+        assert!(first.engine.registry.len() > 0);
+
+        let second = st.reset(Some("always-review"), None).await.expect("builds");
+
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(second.engine.registry.is_empty(), "a reset starts empty");
+        assert_eq!(second.scorer_spec, "always-review");
+        // `scorer_name` comes from `Scorer::name()`, not from the spec, which is what
+        // makes it the thing an audit entry can be attributed to. Here the two happen
+        // to match; under `llama:models/x.gguf` they emphatically do not.
+        assert_eq!(second.scorer_name, "always-review");
+        assert_eq!(first.scorer_name, "rules-v1");
+        // The new graph is live: a node spawns and answers on it.
+        second.engine.graph.link(
+            "u-1",
+            scg_core::EntityType::User,
+            "dev-1",
+            scg_core::EntityType::Device,
+            scg_core::EdgeType::UsedDevice,
+        );
+        second
+            .engine
+            .registry
+            .quiesce(Duration::from_millis(5), 6, Duration::from_secs(5))
+            .await;
+        assert!(second.engine.registry.inspect("u-1", false).await.is_some());
+
+        second.engine.stop().await;
+    }
+
+    /// `reset(None, _)` keeps the spec the server started with. That is what makes
+    /// "the same scenario under `rules` and under `llama:`" a comparison rather than a
+    /// coincidence — the scenario buttons do not each carry their own backend.
+    #[tokio::test]
+    async fn omitting_a_spec_reuses_the_one_the_server_started_with() {
+        let st = state();
+        let sess = st.reset(None, None).await.expect("builds");
+        assert_eq!(sess.scorer_spec, st.default_spec());
+        assert_eq!(sess.scorer_spec, "rules");
+        sess.engine.stop().await;
+    }
+
+    /// `planted` is set-once. It holds the expected-fraudulent ids the dashboard
+    /// compares the graph's conclusions against, and a field the server could rewrite
+    /// afterwards is a field that could be rewritten to match the answer.
+    #[tokio::test]
+    async fn planted_labels_cannot_be_rewritten_after_the_fact() {
+        let st = state();
+        let outcome = st
+            .run_scenario(Scenario::ShardedRing)
+            .await
+            .expect("the ring plants on any backend");
+        let sess = st.session().await;
+
+        let labels = sess.planted();
+        assert!(!labels.expected_flagged.is_empty());
+        assert!(outcome.settled, "a six-node ring settles well inside 20s");
+        assert_eq!(outcome.residual_in_flight, 0);
+
+        // The second write is refused, and the original survives it.
+        assert!(sess.planted.set(Planted::default()).is_err());
+        assert_eq!(
+            sess.planted().expected_flagged,
+            labels.expected_flagged,
+            "a refused write must not have clobbered anything"
+        );
+
+        sess.engine.stop().await;
+    }
+
+    /// The degradation scenario pins its own backend, and that is the only one that
+    /// does. Worth asserting through `run_scenario` rather than on `required_scorer`
+    /// alone, because the pin is only meaningful if the reset actually honours it.
+    #[tokio::test]
+    async fn the_degradation_scenario_arrives_on_the_backend_it_pins() {
+        let st = AppState::new(quiet_cfg(), "rules".into(), builder()).expect("builds");
+
+        // `malformed` is not in this test's ladder, so the swap must fail loudly
+        // rather than silently running the degradation demo on the rule engine and
+        // reporting that nothing degraded.
+        let err = st.run_scenario(Scenario::MalformedInput).await;
+        assert!(
+            err.is_err(),
+            "a pinned backend that cannot be built must not fall back"
+        );
+        let sess = st.session().await;
+        assert_eq!(sess.scorer_spec, "rules", "the original survives the failure");
+        sess.engine.stop().await;
+    }
+}

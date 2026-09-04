@@ -769,6 +769,459 @@ async fn structural_fingerprint_ignores_belief() {
 }
 
 // ---------------------------------------------------------------------------
+// Memory, at the graph level
+//
+// `memory.rs` tests the index in isolation: given disclosures, what does
+// `place` decide. None of that exercises the write path, which is where the
+// interesting failure modes live — placement and storage are two different
+// actors, and every one of these tests is about what happens between them.
+// ---------------------------------------------------------------------------
+
+/// A content vector of the declared width with one hot slot, L2-normalized.
+///
+/// Deliberately not produced by `HashingEmbedder`: these tests assert on exact
+/// placement outcomes against `placement_threshold`, and text whose similarity
+/// is a property of the hashing scheme would make them a test of the embedder.
+/// Orthogonal unit vectors give cosine 1.0 or 0.0 and nothing in between.
+fn vec_hot(dim: usize, hot: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim];
+    if let Some(slot) = v.get_mut(hot % dim.max(1)) {
+        *slot = 1.0;
+    }
+    l2_normalize(&mut v);
+    v
+}
+
+fn chunk_at(doc: &str, ordinal: usize, hot: usize) -> MemoryChunk {
+    MemoryChunk::new(doc, ordinal, format!("{doc} paragraph {ordinal}"), vec_hot(16, hot))
+}
+
+/// Config for the memory tests: small caps so a bound can be reached in a few
+/// chunks, and both background sweeps off so nothing prunes or relinks mid-test.
+fn mem_cfg(max_chunks: usize) -> EngineConfig {
+    EngineConfig {
+        memory: MemoryConfig {
+            max_chunks_per_node: max_chunks,
+            ..MemoryConfig::default()
+        },
+        ..test_cfg()
+    }
+}
+
+#[tokio::test]
+async fn a_chunk_lands_in_a_spawned_node_and_a_near_identical_one_joins_it() {
+    let engine = Engine::start(mem_cfg(12), Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+
+    let first = g.store_chunk(chunk_at("doc-a", 0, 1)).await;
+    let StoreResult::Stored {
+        node_id: ref first_node,
+        chunks_in_node,
+        ..
+    } = first
+    else {
+        panic!("first chunk should have been stored: {first:?}");
+    };
+    assert_eq!(chunks_in_node, 1);
+
+    // Same direction, so cosine 1.0 — comfortably over `placement_threshold`.
+    let second = g.store_chunk(chunk_at("doc-a", 1, 1)).await;
+    let StoreResult::Stored {
+        node_id: ref second_node,
+        chunks_in_node,
+        ..
+    } = second
+    else {
+        panic!("second chunk should have been stored: {second:?}");
+    };
+    assert_eq!(
+        second_node, first_node,
+        "a chunk identical in direction to one already filed must join it, not \
+         spawn a second node — otherwise placement is doing nothing"
+    );
+    assert_eq!(chunks_in_node, 2);
+
+    // Orthogonal: cosine 0.0, under both thresholds, so neither a placement nor
+    // a `Related` edge.
+    let third = g.store_chunk(chunk_at("doc-b", 0, 9)).await;
+    let StoreResult::Stored {
+        node_id: ref third_node,
+        ..
+    } = third
+    else {
+        panic!("third chunk should have been stored: {third:?}");
+    };
+    assert_ne!(
+        third_node, first_node,
+        "an unrelated chunk must not be forced into an existing node"
+    );
+
+    settle(&engine).await;
+
+    let node = engine
+        .registry
+        .inspect(first_node, false)
+        .await
+        .expect("the elected node");
+    assert_eq!(node.entity_type, EntityType::Memory);
+    assert_eq!(node.chunks.len(), 2);
+    assert_eq!(node.chunks[0].id, "doc-a#0");
+    assert_eq!(node.chunks[1].id, "doc-a#1");
+    // Storage is not evidence. A node holding text has no fraud belief.
+    assert_eq!(node.confidence, 0.0);
+
+    let stats = g.memory_stats().await;
+    assert_eq!(stats.indexed, 2, "two distinct nodes should be indexed");
+    assert_eq!(stats.placed_into_existing, 1);
+    assert_eq!(stats.spawned, 2);
+
+    // Retrieval finds the text through the index, without reading any node
+    // directly: `nearest_memories` narrows, then each node scores its own chunks.
+    let hits = g.retrieve(vec_hot(16, 1), 4, 3).await;
+    assert!(!hits.is_empty(), "stored text must be retrievable");
+    assert_eq!(hits[0].node_id, *first_node);
+    assert!(hits.iter().all(|h| h.doc == "doc-a"));
+}
+
+#[tokio::test]
+async fn a_full_node_is_passed_over_at_placement_and_keeps_its_text() {
+    // A full node is skipped by `decide` rather than refusing at the node, because
+    // it discloses its count after every write and placement reads that count. The
+    // graph-level fallback exists for the case where that count is stale — a race
+    // sequential ingestion cannot produce — so the assertion here is that no
+    // fallback was needed *and* nothing was lost, which is the same guarantee
+    // arrived at one step earlier.
+    let engine = Engine::start(mem_cfg(2), Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+    let mut rx = engine.subscribe();
+
+    let first = g.store_chunk(chunk_at("doc-a", 0, 1)).await;
+    let elected = first.node_id().to_string();
+    assert!(first.stored());
+    assert!(g.store_chunk(chunk_at("doc-a", 1, 1)).await.stored());
+
+    // Third identical chunk. The node is at its cap, so placement spawns instead.
+    let third = g.store_chunk(chunk_at("doc-a", 2, 1)).await;
+    let StoreResult::Stored {
+        node_id: spilled,
+        chunks_in_node,
+        ..
+    } = third
+    else {
+        panic!("a full node must not cost the chunk: {third:?}");
+    };
+    assert_ne!(spilled, elected, "the chunk should have gone to a new node");
+    assert_eq!(chunks_in_node, 1);
+
+    settle(&engine).await;
+
+    // The full node kept everything it had. Overflowing it would have been the
+    // other failure: a centroid drifting toward the mean of everything it swallowed.
+    let full = engine
+        .registry
+        .inspect(&elected, false)
+        .await
+        .expect("the full node must still exist");
+    assert_eq!(full.chunks.len(), 2);
+    assert_eq!(full.chunks[0].id, "doc-a#0");
+
+    // Both nodes are still findable, so no text was orphaned.
+    let hits = g.retrieve(vec_hot(16, 1), 4, 3).await;
+    let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+    for want in ["doc-a#0", "doc-a#1", "doc-a#2"] {
+        assert!(ids.contains(&want), "{want} went missing; got {ids:?}");
+    }
+
+    // The spilled chunk is still reachable *from* the full node by content, at
+    // similarity 1.0 — the overflow left a trail rather than two unrelated islands.
+    let spill_snap = engine.registry.inspect(&spilled, false).await.expect("spill");
+    assert!(
+        spill_snap.edges.iter().any(|e| e.target == elected && e.is_related()),
+        "the new node should be linked to the one it overflowed from: {:?}",
+        spill_snap.edges
+    );
+
+    // No fallback was needed, so none is on the record. A run full of these means
+    // the index's counts and the nodes' real ones have drifted apart.
+    while let Ok(ev) = rx.try_recv() {
+        if let ObservabilityEvent::PlacementRedone {
+            elected: e, reason, ..
+        } = ev
+        {
+            panic!("placement should not have been redone for {e}: {reason}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn re_ingesting_a_document_reports_it_rather_than_doubling_the_corpus() {
+    // A duplicate is the one refusal `Graph::store_chunk` must not retry elsewhere.
+    // Every other reason means "not here"; this one means "already in the graph",
+    // and a freshly spawned node has no chunks so it would accept the copy — one
+    // chunk id then names text in two places, every citation to it is ambiguous,
+    // and every retrieval returns it twice.
+    let engine = Engine::start(mem_cfg(12), Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+
+    let first = g.store_chunk(chunk_at("doc-a", 0, 1)).await;
+    let node_id = first.node_id().to_string();
+    assert!(first.stored());
+
+    let again = g.store_chunk(chunk_at("doc-a", 0, 1)).await;
+    match again {
+        StoreResult::Rejected {
+            node_id: ref refused_by,
+            ref chunk_id,
+            ref reason,
+        } => {
+            assert_eq!(refused_by, &node_id, "the refusal must name the node holding it");
+            assert_eq!(chunk_id, "doc-a#0");
+            assert_eq!(reason, DUPLICATE_CHUNK_REASON);
+        }
+        other => panic!("a re-ingested chunk must be reported, not stored: {other:?}"),
+    }
+    settle(&engine).await;
+
+    // One node, one copy. Not two nodes each holding `doc-a#0`.
+    assert_eq!(
+        g.memory_stats().await.indexed,
+        1,
+        "the duplicate must not have spawned a second node"
+    );
+    let snap = engine.registry.inspect(&node_id, false).await.expect("node");
+    assert_eq!(snap.chunks.len(), 1);
+
+    let hits = g.retrieve(vec_hot(16, 1), 4, 3).await;
+    assert_eq!(
+        hits.iter().filter(|h| h.chunk_id == "doc-a#0").count(),
+        1,
+        "a chunk id must name text in exactly one place: {hits:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_related_edge_is_recorded_without_opening_the_scoring_gate() {
+    // The near-miss band: too different to file together, similar enough that
+    // retrieval should be able to walk between them. The edge must be `Related`
+    // rather than `Implicit`, must carry weight 0.0, and must not spend a scoring
+    // call — otherwise ingesting a document drives the fraud scorer once per chunk.
+    let engine = Engine::start(mem_cfg(12), Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+
+    let a = g.store_chunk(chunk_at("doc-a", 0, 0)).await;
+    let a_node = a.node_id().to_string();
+    assert!(a.stored());
+    settle(&engine).await;
+
+    // Two hot slots: cosine ~0.707 against a single-slot vector — above
+    // `related_threshold` (0.55), below `placement_threshold` (0.72).
+    let mut v = vec![0.0f32; 16];
+    v[0] = 1.0;
+    v[5] = 1.0;
+    l2_normalize(&mut v);
+    let near = MemoryChunk::new("doc-b", 0, "a near miss", v);
+    let b = g.store_chunk(near).await;
+    let b_node = b.node_id().to_string();
+    assert!(b.stored());
+    assert_ne!(b_node, a_node, "a near miss must spawn rather than merge");
+    settle(&engine).await;
+
+    let a_snap = engine.registry.inspect(&a_node, true).await.expect("a");
+    let b_snap = engine.registry.inspect(&b_node, true).await.expect("b");
+
+    let edge = a_snap
+        .edges
+        .iter()
+        .find(|e| e.target == b_node)
+        .expect("the two nodes should be linked by content similarity");
+    assert!(edge.is_related());
+    assert!(!edge.is_implicit(), "a content link must not be filed as a hypothesis about entities");
+    assert_eq!(
+        edge.weight, 0.0,
+        "a content link between two paragraphs is not evidence about anybody"
+    );
+    assert!(edge.similarity.is_some_and(|s| s > 0.5 && s < 0.72));
+    // Symmetric: both sides were told and each decided for itself.
+    assert!(b_snap.edges.iter().any(|e| e.target == a_node && e.is_related()));
+
+    // The claim under test: no scoring call, on either side.
+    for snap in [&a_snap, &b_snap] {
+        assert_eq!(snap.confidence, 0.0, "{} gained belief from a content edge", snap.id);
+        assert_eq!(snap.diagnoses, 0, "{} was scored because of a content edge", snap.id);
+        assert!(
+            snap.audit.iter().all(|e| !e.gate.opened),
+            "{} opened the gate; a `Related` edge must not",
+            snap.id
+        );
+    }
+    // A memory node's content neighbour is not a party to anything, so it must
+    // not appear in the fraud context every later inspection reads.
+    assert!(
+        a_snap.neighbor_beliefs.is_empty(),
+        "a content neighbour must not be seeded into `neighbor_beliefs`: {:?}",
+        a_snap.neighbor_beliefs
+    );
+
+    assert_eq!(
+        engine.registry.stats().implicit_edges,
+        0,
+        "a `Related` edge is not an implicit edge and must not be counted as one"
+    );
+}
+
+#[tokio::test]
+async fn an_entity_node_refuses_text_and_a_disabled_subsystem_says_so() {
+    let engine = Engine::start(mem_cfg(12), Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+    g.ensure_node("user-1", EntityType::User);
+    settle(&engine).await;
+
+    // Handed straight to the node, bypassing placement — placement would never
+    // elect a `User`, so this is the only way to test the node's own refusal.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    assert!(engine.registry.send(
+        "user-1",
+        Message::StoreChunk {
+            chunk: Box::new(chunk_at("doc-a", 0, 1)),
+            reply: Some(tx),
+        },
+    ));
+    let result = rx.await.expect("the node should answer rather than panic");
+    match result {
+        StoreResult::Rejected {
+            ref node_id,
+            ref reason,
+            ..
+        } => {
+            assert_eq!(node_id, "user-1");
+            assert_eq!(
+                reason, "User is not a memory node",
+                "the refusal has to name why, not just fail"
+            );
+        }
+        other => panic!("a User must not accept text: {other:?}"),
+    }
+    settle(&engine).await;
+
+    // The refusal is audited, and it did not move belief or open the gate.
+    let snap = engine.registry.inspect("user-1", true).await.expect("user-1");
+    assert!(snap.chunks.is_empty());
+    assert_eq!(snap.confidence, 0.0);
+    let entry = snap
+        .audit
+        .iter()
+        .find(|e| e.note.as_deref().is_some_and(|n| n.contains("rejected doc-a#0")))
+        .expect("the refusal should be on the record");
+    assert!(!entry.gate.opened);
+    assert_eq!(entry.confidence_before, entry.confidence_after);
+
+    // A `User` also discloses nothing, so it can never become a placement
+    // candidate for a later chunk.
+    let hits = g.nearest_memories(vec_hot(16, 1), 4).await;
+    assert!(
+        hits.iter().all(|(id, _)| id.as_str() != "user-1"),
+        "an entity node must never appear in the memory index: {hits:?}"
+    );
+
+    // With the subsystem off there is no index task at all, and the refusal says
+    // that rather than pretending a chunk was filed.
+    let off = EngineConfig {
+        memory: MemoryConfig {
+            enabled: false,
+            ..MemoryConfig::default()
+        },
+        ..test_cfg()
+    };
+    let engine = Engine::start(off, Arc::new(RuleScorer::new()));
+    assert!(!engine.graph.memory_enabled());
+    match engine.graph.store_chunk(chunk_at("doc-a", 0, 1)).await {
+        StoreResult::Rejected { reason, .. } => {
+            assert_eq!(reason, "memory subsystem is disabled");
+        }
+        other => panic!("a disabled subsystem must not store: {other:?}"),
+    }
+    assert!(engine.graph.retrieve(vec_hot(16, 1), 4, 3).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_pruned_memory_node_stops_being_a_placement_candidate() {
+    // The prune-to-index repair path, and the one place where nothing reaches
+    // into a node: a departing memory node clears its own chunks and *discloses*
+    // an empty centroid on the push-only channel, which the index reads as a
+    // removal. Without it, placement keeps electing a dead mailbox and every
+    // chunk routed there is refused — ingestion appears to lose text at random.
+    let cfg = EngineConfig {
+        memory: MemoryConfig {
+            max_chunks_per_node: 12,
+            ..MemoryConfig::default()
+        },
+        metabolism: MetabolismConfig {
+            enabled: true,
+            tick: Duration::from_millis(20),
+            half_life: Duration::from_millis(20),
+            grace: Duration::from_millis(0),
+            prune_floor: 0.05,
+            prune_idle: Duration::from_millis(30),
+            prune_requires_peak: 0.5,
+        },
+        epistemic: EpistemicConfig {
+            enabled: false,
+            ..EpistemicConfig::default()
+        },
+        ..test_cfg()
+    };
+    let engine = Engine::start(cfg, Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+
+    let stored = g.store_chunk(chunk_at("doc-a", 0, 1)).await;
+    let node_id = stored.node_id().to_string();
+    assert!(stored.stored());
+    assert_eq!(g.memory_stats().await.indexed, 1);
+
+    // A memory node has no route to belief of its own — storing text does not
+    // move it and content edges carry weight 0.0 — so the peak that
+    // `prune_requires_peak` gates on has to be delivered. This is the test
+    // arranging a prune, not a claim that memory nodes normally get scored.
+    assert!(g.hard_signal_with(&node_id, HardSignalKind::ManualReport, 0.9));
+
+    for _ in 0..80 {
+        if !engine.registry.contains(&node_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !engine.registry.contains(&node_id),
+        "the node should have been collected; this test proves nothing otherwise"
+    );
+
+    // The index learned about it without anyone asking the node.
+    let mut gone = false;
+    for _ in 0..40 {
+        if g.memory_stats().await.indexed == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        gone,
+        "a pruned memory node must leave the index, or placement keeps electing \
+         a dead mailbox"
+    );
+    assert!(
+        g.nearest_memories(vec_hot(16, 1), 4).await.is_empty(),
+        "a forgotten node must not be returned as a search hit"
+    );
+
+    // And the next chunk is filed successfully rather than bouncing off the
+    // ghost — the whole point of the repair.
+    let next = g.store_chunk(chunk_at("doc-a", 1, 1)).await;
+    assert!(next.stored(), "ingestion should recover, got {next:?}");
+    assert_ne!(next.node_id(), node_id, "memory node ids are never reused");
+}
+
+// ---------------------------------------------------------------------------
 // Rule scorer, as a pure function
 // ---------------------------------------------------------------------------
 

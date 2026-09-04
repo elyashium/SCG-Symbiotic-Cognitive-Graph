@@ -450,6 +450,17 @@ pub struct NodeSnapshot {
     pub chunks: Vec<StoredChunk>,
 }
 
+/// The refusal a node issues for a chunk id it already holds.
+///
+/// Shared as a constant rather than written twice because `Graph::store_chunk` has
+/// to tell this refusal apart from the others, and the distinction is load-bearing:
+/// "node is full" means *try somewhere else*, while a duplicate means *this chunk is
+/// already in the graph*. Retrying a duplicate against a freshly spawned node is how
+/// re-ingesting a document silently doubles the corpus — the new node has no chunks,
+/// so it accepts the copy, and now one chunk id names text in two places. Every
+/// citation to it becomes ambiguous and every retrieval returns it twice.
+pub const DUPLICATE_CHUNK_REASON: &str = "duplicate chunk id";
+
 /// Hard ceiling on the text of a single chunk.
 ///
 /// The chunker in `scg-ingest` targets something much smaller; this is the limit
@@ -536,6 +547,8 @@ pub enum StoreResult {
     /// A rejection rather than a silent overwrite: ingesting the same document twice
     /// should report that it was already there, not quietly double the corpus and
     /// halve every similarity score by diluting centroids with copies of themselves.
+    /// Enforcing that takes both halves — the node refusing, and the caller not
+    /// retrying the refusal elsewhere. See [`DUPLICATE_CHUNK_REASON`].
     Rejected {
         node_id: NodeId,
         chunk_id: String,

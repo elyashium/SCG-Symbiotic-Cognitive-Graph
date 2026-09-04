@@ -270,3 +270,111 @@ fn scorer_builder(workers: usize) -> ScorerBuilder {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_from(argv: &[&str]) -> Args {
+        let mut full = vec!["scg-server"];
+        full.extend_from_slice(argv);
+        Args::try_parse_from(full).expect("valid argv")
+    }
+
+    /// `--fast-decay` compresses the timescale so decay is visible in a demo. It must
+    /// not touch `prune_requires_peak`, which is the condition that stops metabolism
+    /// from garbage-collecting the entire graph: a node is only prunable if it was once
+    /// believed. Relaxing that to make pruning easier to show on stage would be
+    /// demonstrating a bug and calling it a feature.
+    #[test]
+    fn fast_decay_compresses_time_without_relaxing_the_prune_guard() {
+        let base = build_engine_config(&args_from(&[]));
+        let fast = build_engine_config(&args_from(&["--fast-decay"]));
+
+        assert!(fast.metabolism.half_life < base.metabolism.half_life);
+        assert!(fast.metabolism.prune_idle < base.metabolism.prune_idle);
+        assert!(fast.metabolism.grace < base.metabolism.grace);
+        assert_eq!(
+            fast.metabolism.prune_requires_peak,
+            base.metabolism.prune_requires_peak
+        );
+        assert_eq!(fast.metabolism.prune_floor, base.metabolism.prune_floor);
+
+        // The thresholds that decide *what the graph concludes* are untouched by every
+        // demo-timing flag. Only when the sweeps fire changes.
+        assert_eq!(fast.contagion_threshold, base.contagion_threshold);
+        assert_eq!(
+            fast.diagnose_pressure_threshold,
+            base.diagnose_pressure_threshold
+        );
+        assert_eq!(fast.hard_signal_floor, base.hard_signal_floor);
+        assert_eq!(fast.epistemic.similarity_threshold, base.epistemic.similarity_threshold);
+    }
+
+    /// A zero interval would make `tokio::time::interval` panic on construction, taking
+    /// the process down at startup with a message about a timer rather than about the
+    /// flag that was mistyped.
+    #[test]
+    fn a_zero_sweep_interval_is_clamped_rather_than_accepted() {
+        let cfg = build_engine_config(&args_from(&[
+            "--epistemic-interval-secs",
+            "0",
+            "--metabolism-tick-secs",
+            "0",
+        ]));
+        assert_eq!(cfg.epistemic.interval, Duration::from_secs(1));
+        assert_eq!(cfg.metabolism.tick, Duration::from_secs(1));
+    }
+
+    /// The server's sweep defaults differ from `EngineConfig::default()` on purpose —
+    /// 30s is right for a long-lived process and useless in front of an audience. What
+    /// the sweep *concludes* is identical, which the test above pins.
+    #[test]
+    fn the_server_sweeps_faster_than_the_library_default() {
+        let cfg = build_engine_config(&args_from(&[]));
+        let lib = EngineConfig::default();
+        assert!(cfg.epistemic.interval < lib.epistemic.interval);
+        assert!(cfg.epistemic.enabled && cfg.metabolism.enabled);
+
+        let off = build_engine_config(&args_from(&["--no-epistemic", "--no-metabolism"]));
+        assert!(!off.epistemic.enabled && !off.metabolism.enabled);
+    }
+
+    /// Both no-pool backends resolve without touching `scg-inference`, so
+    /// `cargo test -p scg-server` needs no model and no feature flag. A spec that names
+    /// nothing has to fail with the list attached rather than silently picking a default.
+    #[test]
+    fn the_scorer_ladder_resolves_the_two_backends_that_need_no_pool() {
+        let build = scorer_builder(1);
+        assert_eq!(build("rules").expect("builds").name(), "rules-v1");
+        assert_eq!(
+            build("always-review").expect("builds").name(),
+            "always-review"
+        );
+
+        let err = build("not-a-backend").expect_err("an unknown spec must fail");
+        let msg = format!("{err:#}");
+        for expected in ["rules", "always-review", "stub", "malformed", "llama:", "api:"] {
+            assert!(msg.contains(expected), "error omits {expected}: {msg}");
+        }
+    }
+
+    /// A hostname is rejected so that whether the socket is loopback is decidable
+    /// before it is bound — the check that decides whether the no-authentication
+    /// warning fires.
+    #[test]
+    fn a_bind_address_must_be_ip_port_so_loopback_is_decidable() {
+        assert!("127.0.0.1:8080".parse::<SocketAddr>().is_ok());
+        assert!("localhost:8080".parse::<SocketAddr>().is_err());
+        assert!("127.0.0.1:8080"
+            .parse::<SocketAddr>()
+            .expect("valid")
+            .ip()
+            .is_loopback());
+        assert!(!"0.0.0.0:8080"
+            .parse::<SocketAddr>()
+            .expect("valid")
+            .ip()
+            .is_loopback());
+    }
+}

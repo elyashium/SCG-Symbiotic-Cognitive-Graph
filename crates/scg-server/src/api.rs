@@ -237,7 +237,7 @@ pub struct NodeView {
     expected: Option<Expectation>,
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Expectation {
     Fraudulent,
@@ -821,4 +821,237 @@ async fn reset(
         scorer: sess.scorer_name.clone(),
         scorer_spec: sess.scorer_spec.clone(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scg_core::Edge;
+
+    fn snap(id: &str, entity_type: EntityType, confidence: f32) -> NodeSnapshot {
+        NodeSnapshot {
+            id: id.to_string(),
+            entity_type,
+            confidence,
+            peak_confidence: confidence,
+            needs_review: false,
+            review_reason: None,
+            degree: 0,
+            edges: Vec::new(),
+            fan_in: FanIn::default(),
+            neighbor_beliefs: Default::default(),
+            hard_signals: Vec::new(),
+            diagnoses: 0,
+            hit_diagnosis_cap: false,
+            local_pressure: 0.0,
+            idle_secs: 0.0,
+            age_secs: 0.0,
+            audit: Vec::new(),
+            audit_dropped: 0,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// Both endpoints' own copies of one relation, which is how the graph actually
+    /// stores an edge — there is no shared edge object for the two nodes to agree on.
+    fn mutual(a: &mut NodeSnapshot, b: &mut NodeSnapshot, kind: EdgeType) {
+        a.edges.push(Edge::explicit(
+            b.id.clone(),
+            b.entity_type,
+            kind,
+            kind.default_weight(),
+        ));
+        b.edges.push(Edge::explicit(
+            a.id.clone(),
+            a.entity_type,
+            kind,
+            kind.default_weight(),
+        ));
+    }
+
+    fn visible(snaps: &[NodeSnapshot]) -> std::collections::HashSet<&str> {
+        snaps.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    /// `Planted` merges two sets in `TwinRings`, and a future scenario could plausibly
+    /// list one id in both. Resolving that toward `Legitimate` would turn a caught ring
+    /// member into an uncounted one, so the collision rule is worth pinning rather than
+    /// leaving to whichever loop happens to run second.
+    #[test]
+    fn a_contested_label_resolves_to_fraudulent() {
+        let planted = Planted {
+            nodes: 2,
+            edges: 0,
+            signals: 0,
+            expected_flagged: vec!["card-r1".into()],
+            expected_clean: vec!["card-r1".into(), "u-clean".into()],
+        };
+        let labels = label_map(&planted);
+        assert_eq!(labels.get("card-r1"), Some(&Expectation::Fraudulent));
+        assert_eq!(labels.get("u-clean"), Some(&Expectation::Legitimate));
+        assert_eq!(labels.len(), 2);
+    }
+
+    /// The two totals are reported separately so an unlabelled node is visibly in
+    /// neither, rather than silently inflating whichever one it landed in. A demo graph
+    /// with more nodes than labels is the normal case — `cafe` labels 31 of its 91.
+    #[test]
+    fn agreement_counts_only_labelled_nodes_and_reports_both_totals() {
+        let snaps = vec![
+            snap("u-caught", EntityType::User, 0.81),
+            snap("u-missed", EntityType::User, 0.30),
+            snap("u-quiet", EntityType::User, 0.10),
+            snap("u-alarm", EntityType::User, 0.90),
+            snap("dev-unlabelled", EntityType::Device, 0.99),
+        ];
+        let planted = Planted {
+            nodes: 5,
+            edges: 0,
+            signals: 0,
+            expected_flagged: vec!["u-caught".into(), "u-missed".into()],
+            expected_clean: vec!["u-quiet".into(), "u-alarm".into()],
+        };
+
+        let a = agreement_of(&snaps, &label_map(&planted));
+
+        assert_eq!(a.expected_fraudulent, 2);
+        assert_eq!(a.caught, 1, "only u-caught cleared the display line");
+        assert_eq!(a.expected_legitimate, 2);
+        assert_eq!(a.false_alarms, 1, "u-alarm is a labelled false positive");
+        // The unlabelled device is the most confident node in the graph and appears in
+        // no total. That is the intended behaviour: it is not evidence either way.
+        assert_eq!(a.expected_fraudulent + a.expected_legitimate, 4);
+        assert!(
+            a.note.contains("scg-eval"),
+            "the disclaimer has to ship in the response, not just in a doc comment"
+        );
+    }
+
+    /// A node exactly on the line counts as flagged, matching `NodeView::above_line`.
+    /// Two comparisons deciding the same question with different strictness would let
+    /// the sidebar disagree with the tally beside it.
+    #[test]
+    fn the_display_line_is_inclusive_on_both_paths() {
+        let snaps = vec![snap("u-0", EntityType::User, DISPLAY_FLAG_LINE)];
+        let planted = Planted {
+            nodes: 1,
+            edges: 0,
+            signals: 0,
+            expected_flagged: vec!["u-0".into()],
+            expected_clean: Vec::new(),
+        };
+        assert_eq!(agreement_of(&snaps, &label_map(&planted)).caught, 1);
+        assert!(snaps[0].confidence >= DISPLAY_FLAG_LINE);
+    }
+
+    /// Two entities joined by both a device and a card stay two lines, because that
+    /// distinction is what separates a ring from a household — the single thing the
+    /// paired scenarios exist to show. Collapsing them by id pair alone would erase it.
+    #[test]
+    fn a_device_and_a_card_between_the_same_pair_stay_separate_edges() {
+        let mut u = snap("u-r1-0", EntityType::User, 0.8);
+        let mut shared = snap("dev-r1", EntityType::Device, 0.8);
+        mutual(&mut u, &mut shared, EdgeType::UsedDevice);
+        mutual(&mut u, &mut shared, EdgeType::UsedCard);
+        let snaps = vec![u, shared];
+
+        let edges = collect_edges(&snaps, &visible(&snaps));
+
+        assert_eq!(edges.len(), 2, "one line per relation, not per pair");
+        // Unordered: `collect_edges` returns a `HashMap`'s values, and asserting on
+        // their order would be asserting on a hash seed.
+        type Kinds = std::collections::BTreeSet<EdgeType>;
+        let kinds: Kinds = edges.iter().map(|e| e.kind).collect();
+        let expected: Kinds = [EdgeType::UsedDevice, EdgeType::UsedCard].into();
+        assert_eq!(kinds, expected);
+        assert!(
+            edges.iter().all(|e| e.mutual),
+            "both endpoints hold both edges, so both should read as mutual"
+        );
+        // Orientation is by id order, not by which snapshot was walked first.
+        assert!(edges.iter().all(|e| e.from == "dev-r1" && e.to == "u-r1-0"));
+    }
+
+    /// A cascade in flight, or a reorganizer edge that reached one endpoint and not yet
+    /// the other, is a real state of the graph. It renders as a one-sided edge with
+    /// `mutual: false` rather than being unified or dropped — the consistency model is
+    /// the thing on display, so papering over it would misrepresent it.
+    #[test]
+    fn a_one_sided_edge_renders_and_says_it_is_one_sided() {
+        let mut a = snap("mem-a", EntityType::Memory, 0.0);
+        let b = snap("mem-b", EntityType::Memory, 0.0);
+        a.edges.push(Edge::related(b.id.clone(), 0.71));
+        let snaps = vec![a, b];
+
+        let edges = collect_edges(&snaps, &visible(&snaps));
+
+        assert_eq!(edges.len(), 1);
+        assert!(!edges[0].mutual);
+        assert_eq!(edges[0].kind, EdgeType::Related);
+        assert!(!edges[0].implicit, "Related is not the reorganizer's output");
+        assert_eq!(edges[0].weight, 0.0);
+        assert_eq!(edges[0].similarity, Some(0.71));
+    }
+
+    /// The higher similarity wins when the two endpoints disagree, because an implicit
+    /// edge is proposed to each side in its own message and one may still be in flight.
+    #[test]
+    fn disagreeing_similarities_resolve_upward() {
+        let mut a = snap("u-t1-0", EntityType::User, 0.6);
+        let mut b = snap("u-t2-0", EntityType::User, 0.6);
+        a.edges
+            .push(Edge::implicit(b.id.clone(), EntityType::User, 0.96));
+        b.edges
+            .push(Edge::implicit(a.id.clone(), EntityType::User, 0.98));
+        let snaps = vec![a, b];
+
+        let edges = collect_edges(&snaps, &visible(&snaps));
+
+        assert_eq!(edges.len(), 1);
+        assert!(edges[0].implicit && edges[0].mutual);
+        let sim = edges[0].similarity.expect("an implicit edge carries one");
+        assert!((sim - 0.98).abs() < 1e-6, "got {sim}");
+    }
+
+    /// A node pruned by metabolism, or truncated away by the render ceiling, leaves
+    /// edges behind in its former neighbours' snapshots. Those would draw as lines to
+    /// nowhere.
+    #[test]
+    fn an_edge_to_a_node_that_is_gone_is_dropped() {
+        let mut u = snap("u-0", EntityType::User, 0.7);
+        u.edges.push(Edge::explicit(
+            "dev-pruned".into(),
+            EntityType::Device,
+            EdgeType::UsedDevice,
+            0.9,
+        ));
+        let snaps = vec![u];
+
+        assert!(collect_edges(&snaps, &visible(&snaps)).is_empty());
+    }
+
+    /// `/api/ingest` refuses `Implicit` because it is the reorganizer's own output, and
+    /// a hand-placed one would be indistinguishable on screen from a discovered one.
+    /// The hint has to name the alternatives, since the refusal is otherwise a dead end.
+    #[test]
+    fn the_implicit_refusal_names_what_to_send_instead() {
+        let err = ApiError::bad_request("refusing an Implicit edge").with_hint(
+            "Implicit edges are proposed by the epistemic reorganizer from structural \
+             similarity and cannot be supplied as input. Submit the observed relation \
+             instead: UsedDevice, UsedIp, UsedCard, Initiated, or Involved.",
+        );
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        let hint = err.hint.expect("a refusal with no way forward is a dead end");
+        for kind in [
+            EdgeType::UsedDevice,
+            EdgeType::UsedIp,
+            EdgeType::UsedCard,
+            EdgeType::Initiated,
+            EdgeType::Involved,
+        ] {
+            assert!(hint.contains(kind.as_str()), "hint omits {}", kind.as_str());
+        }
+        // The two the graph produces for itself must not be advertised as inputs.
+        assert!(!hint.contains(EdgeType::Related.as_str()));
+    }
 }

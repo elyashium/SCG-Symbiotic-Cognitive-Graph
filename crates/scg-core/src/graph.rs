@@ -30,7 +30,7 @@ use crate::registry::GraphRegistry;
 use crate::scorer::Scorer;
 use crate::types::{
     ChunkQuery, EdgeType, EntityType, HardSignalKind, MemoryChunk, MemoryDisclosure, NodeId,
-    PendingEmbedding, RetrievedChunk, StoreResult,
+    PendingEmbedding, RetrievedChunk, StoreResult, DUPLICATE_CHUNK_REASON,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -231,6 +231,15 @@ impl Graph {
                     return result;
                 }
                 Some(StoreResult::Rejected { reason, .. }) => {
+                    // A duplicate is the one refusal that must not be retried. Every
+                    // other reason means "not here" and the chunk belongs somewhere
+                    // else; this one means "already in the graph", and a fresh node
+                    // would happily accept the copy — leaving one chunk id naming
+                    // text in two places, which makes every citation to it ambiguous
+                    // and returns it twice from every retrieval.
+                    if reason == DUPLICATE_CHUNK_REASON {
+                        return reject(node_id, reason);
+                    }
                     // Deliberately not forgotten. `forget` would make every chunk it
                     // already holds unfindable, which turns a full node into lost
                     // text — a far worse outcome than one wasted round trip.
@@ -335,16 +344,14 @@ impl Graph {
         }
     }
 
-    /// Drop a node from the memory index.
-    ///
-    /// Called when a memory node is pruned. A stale entry is not merely untidy:
-    /// placement keeps electing a dead mailbox, and every chunk routed there is
-    /// refused, so ingestion appears to lose text at random.
-    pub fn forget_memory(&self, node_id: &str) {
-        if let Some(index) = self.index.as_ref() {
-            index.forget(node_id);
-        }
-    }
+    // There is deliberately no `forget_memory` on this facade. A pruned memory node
+    // removes itself from the index by disclosing an empty centroid on its way out
+    // (`CognitiveNode::depart`), which `memory::apply_disclosure` reads as a removal.
+    // Offering a second, external way to evict an entry would mean the index could be
+    // told a node is gone while that node is still running and still disclosing —
+    // and the disclosure would silently put it back. The one caller that genuinely
+    // needs to force an eviction is `store_chunk`, when a node did not answer at all,
+    // and it holds the `MemoryIndex` directly.
 
     /// Ask one node to take a chunk and wait for its answer.
     ///

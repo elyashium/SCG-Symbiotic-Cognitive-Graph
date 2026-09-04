@@ -1,6 +1,6 @@
 # Implementation status
 
-Last updated 2026-09-02.
+Last updated 2026-09-04.
 
 ## The one thing to read first
 
@@ -130,7 +130,7 @@ weaker thing than knowing the retrieval is any good.
 
 ## Test census
 
-284 test functions exist. **None has ever been run.** The count is reproducible:
+308 test functions exist. **None has ever been run.** The count is reproducible:
 
 ```bash
 grep -rE '^[[:space:]]*#\[(test|tokio::test)\]' crates/*/src | wc -l
@@ -138,33 +138,45 @@ grep -rE '^[[:space:]]*#\[(test|tokio::test)\]' crates/*/src | wc -l
 
 | crate | tests | where they are |
 | --- | --- | --- |
-| `scg-core` | 89 | `tests.rs` 36, `agent.rs` 24, `memory.rs` 12, `embed.rs` 11, `reason.rs` 6 |
+| `scg-core` | 95 | `tests.rs` 42, `agent.rs` 24, `memory.rs` 12, `embed.rs` 11, `reason.rs` 6 |
 | `scg-inference` | 119 | 109 of them in the default build; `llama.rs` (5) and `api.rs` (5) need their features |
 | `scg-ingest` | 36 | `chunk.rs` 24, `lib.rs` 12 |
 | `scg-cli` | 25 | `command.rs` 15, `exec.rs` 5, `main.rs` 5 |
 | `scg-eval` | 11 | all in `metrics.rs` |
-| `scg-server` | 4 | `scenarios.rs` 3, `ws.rs` 1 |
+| `scg-server` | 22 | `api.rs` 8, `state.rs` 5, `main.rs` 5, `scenarios.rs` 3, `ws.rs` 1 |
 
 A test count is not coverage and is certainly not a passing suite. It is here because the
-two smallest numbers in the column are the honest part: `scg-eval` produces the judged
-deliverable and has tests in one file of four, and `scg-server`'s routes and handlers have
-neither tests nor a read-through.
+smallest number in the column is the honest part: `scg-eval` produces the judged deliverable
+and has tests in one file of four.
 
 ## What hand-verification has found
 
 Reading is not compiling, but it is not nothing either. A file-by-file pass over `scg-core`,
 `scg-inference`, and `scg-eval` found three code defects, two claims that were false as
-written, one latent metric overflow, one file with no tests, and one whole crate with no tests.
-All three code defects would have compiled and passed the existing tests, and none is
-observable in a **default** `scg-eval` run — the honest version of this section says so rather
-than implying the pass rescued numbers that do not yet exist. `scg-server` has **not** had this
-pass: its routes and handlers are still unread, and so is `frontend/`.
+written, one latent metric overflow, one file with no tests, and one whole crate with no
+tests. A later pass over the memory subsystem found one more defect, one dead method whose
+documentation described a mechanism it was not part of, and one planned test that could not
+reach the branch it was named after. Every code defect would have compiled and passed the
+existing tests, and none is observable in a **default** `scg-eval` run — the honest version
+of this section says so rather than implying the pass rescued numbers that do not yet exist.
 
-Neither have the modules written afterwards. `scg-core/src/{agent,memory,embed,reason}.rs`,
+The modules written afterwards have had a narrower pass. `scg-core/src/{agent,embed,reason}.rs`,
 all of `scg-ingest`, all of `scg-cli`, and `scg-inference`'s `{http,openai,ollama,reasoner,
-embedder}.rs` postdate the pass. Their invariants were reasoned through and pinned with
-tests as they were written, which is what the pass did retroactively for the older files,
-but a second reader has not been over them and this document should not imply one has.
+embedder}.rs` postdate the original pass and have not had one. Their invariants were reasoned
+through and pinned with tests as they were written, which is what the pass did retroactively
+for the older files, but a second reader has not been over them and this document should not
+imply one has.
+
+Two subsystems are exceptions. The memory subsystem — `memory.rs`, `Graph::store_chunk`, and
+`CognitiveNode::{store_chunk,retrieve,depart}` — was read end to end while writing the
+graph-level tests, which is where the three memory findings below came from. `scg-server` has
+now had the same treatment: all five of its files were read, and the eighteen tests that came
+out of it are described in their own section below. That pass found no defect. What it found
+was that the crate's
+load-bearing properties were all *unpinned* — the label-collision rule, the display line being
+inclusive on two independent code paths, the ordering that keeps a failed scorer build from
+destroying a live graph, and `--fast-decay` leaving `prune_requires_peak` alone. Each was
+correct and each would have stayed correct only by accident.
 
 ### `scg-core`, where the concurrency invariants live
 
@@ -203,6 +215,40 @@ Neither defect was reachable from the existing tests, because both need a graph 
 while a cascade is still in flight. `shutdown_accounts_for_the_messages_it_abandons` and
 `a_settled_graph_can_still_be_measured_after_a_reset` cover that shape now, and both
 deliberately skip the usual `settle` first — settling before shutdown is what hides it.
+
+**A duplicate chunk was retried onto a fresh node.** `store_chunk`'s fallback treats a
+node's refusal as "not here, try elsewhere" and spawns a new node for the chunk. That is
+right for every reason but one. A duplicate id means *already in the graph*, and a freshly
+spawned node holds nothing, so it accepts the copy — leaving one chunk id naming text in
+two places, which makes every citation to it ambiguous and returns it twice from every
+retrieval. `StoreResult::Rejected`'s own doc comment already forbade exactly this
+("ingesting the same document twice should report that it was already there, not quietly
+double the corpus"); the node held up its half and the caller undid it. The refusal string
+is now `types::DUPLICATE_CHUNK_REASON`, shared rather than written twice, because the
+distinction is load-bearing at two sites and a reworded sentence in one of them would
+silently re-enable duplicate storage. `re_ingesting_a_document_reports_it_rather_than_
+doubling_the_corpus` pins it.
+
+Finding that needed the reachability question answered, and the answer moved a second test.
+`memory::decide` passes over a full node at placement time, because a node discloses its
+count after every write and placement reads that count. So the graph-level fallback is not
+reachable by filling a node sequentially at all — it is a race path, for a count that went
+stale between disclosure and delivery. The test that was going to exercise it through a
+full node now asserts the guarantee one step earlier, where it actually holds, and says in
+its own comment why the fallback is not what it is testing. A test whose setup cannot reach
+the branch it names is worse than no test: it reports green for a path nothing ran.
+
+**`Graph::forget_memory` was dead, and its doc comment was wrong about the mechanism.** One
+match repository-wide: its own definition. It claimed to be "called when a memory node is
+pruned", but a pruned memory node removes itself by clearing its chunks and disclosing an
+empty centroid on the push-only channel (`CognitiveNode::depart`), which
+`memory::apply_disclosure` reads as a removal. It was deleted rather than wired up, and the
+absence is now commented where the method was: an external eviction could tell the index a
+node is gone while that node is still running and still disclosing, and the next disclosure
+would silently put it back. The one caller that genuinely must force an eviction —
+`store_chunk`, when a node did not answer at all — holds the `MemoryIndex` directly.
+`a_pruned_memory_node_stops_being_a_placement_candidate` covers the disclosure path, which
+had no test at the graph level despite being the operative one.
 
 The same pass confirmed the guardrail that matters most. Across all five `scg-core` files,
 the only registry methods a node calls are `send`, `emit`, `deregister`, and the counters:
@@ -330,6 +376,67 @@ none, so the crate is no longer untested but is not covered either. The largest 
 is `dataset.rs`: it was read closely and the reachability argument above depends on it, but
 nothing asserts that `add_ring` keeps its minimum size at 3, which is the fact `MIN_COMPONENT`
 was reasoned against.
+
+### `scg-server`, where nothing was wrong and nothing was pinned
+
+The read-through of all five files found **no defect**. What it found was four load-bearing
+properties that were correct only by inspection, in a crate that had 4 tests and none in the
+two files holding the logic. The distinction matters for what this section is worth: nothing
+here is a bug report, and the tests are not regression tests for anything that broke. They are
+the difference between a property being true and a property being *enforced*.
+
+**A contested label resolves to fraudulent.** `TwinRings` merges two `Planted` sets, and
+`label_map` inserts `expected_clean` first so `expected_flagged` wins a collision. Reverse the
+two loops — a plausible tidy-up, since neither ordering looks significant — and a caught ring
+member silently becomes an uncounted one, which *lowers* the number on screen. A demo whose
+mistakes flatter it is the failure mode worth guarding first, so the two directions where a
+change would be invisible are both asserted: which label wins, and that unlabelled nodes are
+counted in neither total. `cafe` labels 31 of its 91 nodes, so the unlabelled case is the
+normal one, not an edge case.
+
+**The display line is inclusive on two independent paths.** `NodeView::above_line` and
+`agreement_of` each compare `confidence` against `DISPLAY_FLAG_LINE` with their own `>=`.
+Nothing forces them to agree, and a node exactly on the line is the only input that can tell
+them apart — at which point the sidebar contradicts the tally beside it. Both are now pinned
+against a snapshot constructed at exactly the line.
+
+**A failed scorer build must not destroy a running graph.** `AppState::reset` calls
+`new_session` to completion *before* taking the write lock, so a typo'd `--scorer
+llama:models/typo.gguf` returns 400 with the old graph still serving. That ordering is the
+whole guarantee, it is two statements apart, and reordering them looks like a simplification.
+The test asserts more than presence: it asserts the graph still *answers*, via an `Inspect`
+round-trip to a live node, which fails if the node tasks were stopped even though
+`registry.len()` would still read the same. It also asserts `Arc::ptr_eq` on the session and
+that the generation counter did not advance.
+
+**`--fast-decay` must not relax `prune_requires_peak`.** The flag compresses half-life, grace,
+and idle so decay is visible in front of an audience. `prune_requires_peak` is the condition
+that a node was once believed before it can be pruned, and it is what stops metabolism from
+garbage-collecting the whole graph; lowering it would make pruning easier to demonstrate by
+turning it into the bug it is designed not to be. The test pins that it is untouched, and — the
+broader claim — that every demo-timing flag leaves `contagion_threshold`,
+`diagnose_pressure_threshold`, `hard_signal_floor`, and the epistemic similarity threshold
+identical to the library defaults. Timing changes when the graph reasons, never what it
+concludes.
+
+Four smaller ones came out of the same read. A zero `--epistemic-interval-secs` is clamped to
+one second, because `tokio::time::interval` panics on a zero period and the process would die
+at startup complaining about a timer rather than about the flag. `collect_edges` keys on the id
+pair *and* the edge kind, so a pair sharing both a device and a card stays two lines — the
+single distinction separating `ShardedRing` from `SharedTablet`, which collapsing by pair alone
+would erase. A one-sided edge renders with `mutual: false` rather than being unified or
+dropped, because a cascade in flight is a real state of the graph and the consistency model is
+the thing on display. And the `Implicit`-edge refusal names all five relations a client may
+send instead, since a 400 with no way forward is where a live demo stops.
+
+The whole suite runs with no model, no network, and no feature flag: the `rules` and
+`always-review` backends need no inference pool, and `state.rs`'s test ladder deliberately
+omits `malformed` so that the degradation scenario's pinned backend can be checked to *fail
+loudly* rather than silently falling back to the rule engine and reporting that nothing
+degraded. `api.rs`'s tests are pure functions over hand-built `NodeSnapshot`s and bind no
+socket. `scg-server` now has 22 tests.
+
+`frontend/` remains unread and has never been typechecked.
 
 ## Documentation
 
