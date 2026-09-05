@@ -352,7 +352,10 @@ mod tests {
             "always-review"
         );
 
-        let err = build("not-a-backend").expect_err("an unknown spec must fail");
+        let err = match build("not-a-backend") {
+            Ok(_) => panic!("an unknown spec must fail"),
+            Err(e) => e,
+        };
         let msg = format!("{err:#}");
         for expected in ["rules", "always-review", "stub", "malformed", "llama:", "api:"] {
             assert!(msg.contains(expected), "error omits {expected}: {msg}");

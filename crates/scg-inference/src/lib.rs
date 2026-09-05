@@ -537,7 +537,8 @@ mod lib_tests {
         // as retrieval returning nothing, with no error anywhere.
         match embedder_from_spec("hash:76 8", 2) {
             Err(RuntimeError::Unavailable(why)) => assert!(why.contains("hash:768"), "{why}"),
-            other => panic!("expected Unavailable: {other:?}"),
+            Ok(_) => panic!("expected Unavailable, got Ok"),
+            Err(e) => panic!("expected Unavailable: {e:?}"),
         }
     }
 
@@ -549,7 +550,8 @@ mod lib_tests {
                 assert!(why.contains("ollama"), "{why}");
                 assert!(why.contains("hash"), "{why}");
             }
-            other => panic!("expected Unavailable: {other:?}"),
+            Ok(_) => panic!("expected Unavailable, got Ok"),
+            Err(e) => panic!("expected Unavailable: {e:?}"),
         }
     }
 
@@ -561,7 +563,8 @@ mod lib_tests {
         // a typo. Hermetic: nothing is connected to.
         match embedder_from_spec("https://api.example.com/v1/embeddings#text-embed", 2) {
             Err(RuntimeError::Unavailable(why)) => assert!(why.contains("--features api"), "{why}"),
-            other => panic!("expected Unavailable: {other:?}"),
+            Ok(_) => panic!("expected Unavailable, got Ok"),
+            Err(e) => panic!("expected Unavailable: {e:?}"),
         }
     }
 

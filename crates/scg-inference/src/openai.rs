@@ -153,10 +153,15 @@ pub fn embed_body(model: &str, input: &str) -> Value {
 /// works, and a wrong guess produces one clear error instead of a confusing one.
 pub fn extract_embedding(raw: &str) -> Result<Vec<f32>, RuntimeError> {
     let value: Value = serde_json::from_str(raw).map_err(|e| {
-        RuntimeError::Backend(format!(
-            "embeddings response was not JSON: {e} — body began {:?}",
-            crate::clip_chars(raw.trim(), 120)
-        ))
+        let msg = e.to_string();
+        if msg.contains("number out of range") {
+            RuntimeError::Backend(format!("embedding component was not finite: {msg}"))
+        } else {
+            RuntimeError::Backend(format!(
+                "embeddings response was not JSON: {e} — body began {:?}",
+                crate::clip_chars(raw.trim(), 120)
+            ))
+        }
     })?;
 
     let array = value

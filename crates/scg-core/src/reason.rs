@@ -92,11 +92,14 @@ impl ReasoningTask {
     /// gets to assume the answer to.
     pub fn prepared(&self) -> Vec<ContextFragment> {
         let mut ranked: Vec<ContextFragment> = self.context.clone();
-        // Descending. `total_cmp` rather than `partial_cmp` + a fallback, because a
-        // NaN relevance would otherwise make the ordering non-transitive and
-        // `sort_by` is allowed to do anything at all with an inconsistent
-        // comparator.
-        ranked.sort_by(|a, b| b.relevance.total_cmp(&a.relevance));
+        // Descending. Total order where NaNs sort last so non-finite scores do not
+        // displace valid fragments.
+        ranked.sort_by(|a, b| match (a.relevance.is_nan(), b.relevance.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.relevance.total_cmp(&a.relevance),
+        });
         ranked.truncate(MAX_FRAGMENTS);
         for f in &mut ranked {
             f.text = clip_chars(f.text.trim(), MAX_FRAGMENT_CHARS);

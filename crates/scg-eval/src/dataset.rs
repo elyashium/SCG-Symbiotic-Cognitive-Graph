@@ -562,7 +562,7 @@ impl<'a> CohortBuilder<'a> {
                 EntityType::Ip => EdgeType::UsedIp,
                 // Users are not linked to shared transactions; nothing else is
                 // shareable in this schema.
-                EntityType::User | EntityType::Transaction => continue,
+                EntityType::User | EntityType::Transaction | EntityType::Memory => continue,
             };
             self.link(user, EntityType::User, id, *t, edge);
         }

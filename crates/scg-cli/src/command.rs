@@ -113,9 +113,11 @@ pub fn parse(line: &str) -> Result<Option<Command>, ParseError> {
 
     match verb.to_lowercase().as_str() {
         "ingest" | "load" | "add" => parse_ingest(rest),
-        "ask" | "?" => require_prose(rest, U_ASK).map(|question| Command::Ask { question }),
+        "ask" | "?" => {
+            require_prose(rest, U_ASK).map(|question| Some(Command::Ask { question }))
+        }
         "search" | "find" | "s" => {
-            require_prose(rest, U_SEARCH).map(|question| Command::Search { question })
+            require_prose(rest, U_SEARCH).map(|question| Some(Command::Search { question }))
         }
         "trace" => Ok(Some(Command::Trace)),
         "docs" | "documents" => Ok(Some(Command::Docs)),

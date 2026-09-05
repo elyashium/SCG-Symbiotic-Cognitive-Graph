@@ -377,7 +377,10 @@ mod tests {
     fn a_backend_that_does_not_exist_is_an_error_not_a_downgrade() {
         // A run that quietly measured a stub and reported it as a model is the worst
         // outcome available here.
-        let err = build_scorer("wombat", 2).unwrap_err().to_string();
+        let err = match build_scorer("wombat", 2) {
+            Ok(_) => panic!("expected failure for backend wombat"),
+            Err(e) => e.to_string(),
+        };
         assert!(err.contains("wombat"), "{err}");
         assert!(err.contains("available"), "{err}");
     }
