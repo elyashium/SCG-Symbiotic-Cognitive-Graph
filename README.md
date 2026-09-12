@@ -69,6 +69,8 @@ C++ toolchain, and no model.
 
 Read [Architecture](docs/architecture.md) for the actor boundaries and [Evaluation](docs/evaluation.md) for the held-out measurement protocol.
 
+[Interview prep](docs/interview-prep.md) is the same material in question-and-answer form: the design derived from first principles, the internals with the code that implements them, and the questions this design invites — including the ones where the honest answer is that nothing has been measured yet.
+
 ## Evidence expected from a run
 
 SCG should report, from the same reproducible evaluation harness:
