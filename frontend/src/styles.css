@@ -579,6 +579,172 @@ textarea {
   color: var(--violet);
 }
 
+.field-label {
+  display: block;
+  margin: 7px 0 3px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.memory-agent-card form {
+  margin-top: 8px;
+}
+
+.memory-agent-card textarea {
+  margin-bottom: 2px;
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.memory-agent-card select {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 7px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 11px;
+}
+
+.knowledge-workflow {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 10px;
+}
+
+.knowledge-workflow h4 {
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+
+.knowledge-workflow > p {
+  margin: 3px 0 7px;
+}
+
+.knowledge-source {
+  margin: 5px 0;
+  color: var(--text-dim);
+  font-size: 10.5px;
+}
+
+.knowledge-source summary {
+  cursor: pointer;
+}
+
+.knowledge-source p {
+  max-height: 120px;
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.knowledge-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-left: 2px solid var(--accent);
+  margin: 5px 0 8px;
+  padding: 5px 0 5px 8px;
+  font-size: 10.5px;
+}
+
+.knowledge-candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.knowledge-candidate span {
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.knowledge-action {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+  padding-top: 5px;
+}
+
+.agent-form {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 10px !important;
+}
+
+.tool-result {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-left: 2px solid var(--accent);
+  margin-top: 8px;
+  padding: 4px 0 4px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.tool-result p {
+  margin: 2px 0;
+}
+
+.agent-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+}
+
+.agent-stats {
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+}
+
+.agent-result details {
+  margin-top: 3px;
+}
+
+.agent-result summary {
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.agent-trace {
+  padding-left: 18px;
+  margin: 5px 0 0;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.memory-chunks li.memory-chunk {
+  display: block;
+  border-bottom: 1px solid var(--line);
+  padding: 5px 0;
+}
+
+.memory-chunk-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+}
+
+.memory-chunk p {
+  color: var(--text-dim);
+  font-size: 11px;
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .audit {
   list-style: none;
   margin: 6px 0 0;

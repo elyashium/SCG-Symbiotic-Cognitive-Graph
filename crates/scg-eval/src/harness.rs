@@ -22,9 +22,7 @@
 //!   event instead of something smeared through ingest.
 
 use crate::dataset::Record;
-use scg_core::{
-    Engine, EngineConfig, NodeSnapshot, QuiesceResult, RegistryStats, Scorer,
-};
+use scg_core::{Engine, EngineConfig, NodeSnapshot, QuiesceResult, RegistryStats, Scorer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +36,8 @@ const STABLE_POLLS: usize = 6;
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub snapshots: Vec<NodeSnapshot>,
+    /// Snapshot after evidence but before an optional metabolic measurement.
+    pub pre_metabolism_snapshots: Option<Vec<NodeSnapshot>>,
     pub stats: RegistryStats,
     /// Settling after the structural graph is built and before any evidence
     /// exists. Should show few diagnoses: shared infrastructure alone is not
@@ -45,6 +45,10 @@ pub struct RunOutcome {
     pub structure: PhaseTiming,
     /// Settling after the hard signals land. This is the cascade.
     pub evidence: PhaseTiming,
+    /// Optional post-cascade observation window for experiments that measure
+    /// background decay. Keeping it separate from the evidence cascade makes
+    /// clear which work was event-triggered and which work was scheduled.
+    pub metabolism: Option<MetabolismTiming>,
     pub links_applied: usize,
     pub links_rejected: usize,
     pub signals_applied: usize,
@@ -53,6 +57,16 @@ pub struct RunOutcome {
     /// recall figure below it is understated for a reason that has nothing to do
     /// with detection.
     pub signals_undeliverable: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MetabolismTiming {
+    pub observation: Duration,
+    pub quiesce: QuiesceResult,
+    pub diagnoses: u64,
+    pub messages: u64,
+    pub decayed_nodes: usize,
+    pub pruned: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,11 +87,16 @@ impl RunOutcome {
     /// reacting when it was snapshotted has confidences in mid-flight, and
     /// reporting precision over those would be reporting a race.
     pub fn settled(&self) -> bool {
-        self.structure.quiesce.settled && self.evidence.quiesce.settled
+        self.structure.quiesce.settled
+            && self.evidence.quiesce.settled
+            && self.metabolism.map_or(true, |m| m.quiesce.settled)
     }
 
     pub fn nodes_hitting_diagnosis_cap(&self) -> usize {
-        self.snapshots.iter().filter(|s| s.hit_diagnosis_cap).count()
+        self.snapshots
+            .iter()
+            .filter(|s| s.hit_diagnosis_cap)
+            .count()
     }
 
     pub fn nodes_needing_review(&self) -> usize {
@@ -97,6 +116,7 @@ pub async fn run_split(
     cfg: EngineConfig,
     scorer: Arc<dyn Scorer>,
     include_audit: bool,
+    metabolism_observation: Duration,
 ) -> RunOutcome {
     // 60s rather than the 10s used in unit tests: a full split is tens of
     // thousands of nodes, and a timeout here does not just slow the run down, it
@@ -165,15 +185,67 @@ pub async fn run_split(
         .await;
     let after_evidence = engine.registry.stats();
 
+    let pre_metabolism_snapshots = if metabolism_observation.is_zero() {
+        None
+    } else {
+        Some(engine.registry.inspect_all(include_audit).await)
+    };
+
+    let metabolism = if metabolism_observation.is_zero() {
+        None
+    } else {
+        // This is an explicit measurement phase. The graph first settles after
+        // evidence, then remains live long enough for the configured decay and
+        // pruning policy to act, and finally settles again before snapshotting.
+        tokio::time::sleep(metabolism_observation).await;
+        let q_metabolism = engine
+            .registry
+            .quiesce(POLL, STABLE_POLLS, quiesce_timeout)
+            .await;
+        let after_metabolism = engine.registry.stats();
+        Some(MetabolismTiming {
+            observation: metabolism_observation,
+            quiesce: q_metabolism,
+            diagnoses: after_metabolism
+                .diagnoses
+                .saturating_sub(after_evidence.diagnoses),
+            messages: after_metabolism
+                .messages_sent
+                .saturating_sub(after_evidence.messages_sent),
+            decayed_nodes: 0,
+            pruned: after_metabolism
+                .pruned
+                .saturating_sub(after_evidence.pruned),
+        })
+    };
+
     // Snapshots come from the nodes themselves, one `Inspect` message each. There
     // is no path in this crate that reads node memory directly, and that is the
     // point rather than an inconvenience.
     let snapshots = engine.registry.inspect_all(include_audit).await;
+    let metabolism = match (pre_metabolism_snapshots.as_ref(), metabolism) {
+        (Some(before), Some(mut measurement)) => {
+            let after_by_id: std::collections::HashMap<&str, &NodeSnapshot> = snapshots
+                .iter()
+                .map(|snapshot| (snapshot.id.as_str(), snapshot))
+                .collect();
+            measurement.decayed_nodes = before
+                .iter()
+                .filter(|snapshot| match after_by_id.get(snapshot.id.as_str()) {
+                    Some(after) => after.confidence + f32::EPSILON < snapshot.confidence,
+                    None => snapshot.confidence > 0.0,
+                })
+                .count();
+            Some(measurement)
+        }
+        (_, measurement) => measurement,
+    };
     let stats = engine.registry.stats();
     engine.shutdown().await;
 
     RunOutcome {
         snapshots,
+        pre_metabolism_snapshots,
         stats,
         structure: PhaseTiming {
             submit: submit_structure,
@@ -193,6 +265,7 @@ pub async fn run_split(
                 .messages_sent
                 .saturating_sub(after_structure.messages_sent),
         },
+        metabolism,
         links_applied,
         links_rejected,
         signals_applied,

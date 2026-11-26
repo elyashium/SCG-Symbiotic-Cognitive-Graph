@@ -17,11 +17,11 @@
 //! does not have.
 
 use crate::dataset::{
-    all_innocents, all_rings, flatten, Cohort, InnocentGroup, InnocentKind, Ring, RingKind,
+    all_innocents, all_rings, flatten, Cohort, InnocentGroup, InnocentKind, Record, Ring, RingKind,
     TuningSplit,
 };
 use crate::harness::RunOutcome;
-use scg_core::{EntityType, NodeId, NodeSnapshot, UNCORROBORATED_CEILING};
+use scg_core::{EdgeType, EntityType, NodeId, NodeSnapshot, UNCORROBORATED_CEILING};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -116,6 +116,9 @@ pub struct NodeMetrics {
     /// decision, and conflating the two hides the difference between "wrong" and
     /// "declined to guess".
     pub needs_review: usize,
+    /// Labeled nodes pruned or otherwise absent from the final graph. They are
+    /// counted as unflagged in the confusion matrix rather than dropped.
+    pub missing_labeled_nodes: usize,
     /// How many flagged nodes were in a group the generator planted as innocent,
     /// broken down by kind. This is the false-positive story in the form an
     /// operator would ask for it.
@@ -291,7 +294,45 @@ pub fn node_metrics(
     threshold: f32,
 ) -> (NodeMetrics, usize) {
     let (_, _, labels) = flatten(cohorts);
-    let (overall, by_type, unlabeled) = node_counts(&outcome.snapshots, &labels, threshold);
+    let (mut overall, mut by_type, unlabeled) = node_counts(&outcome.snapshots, &labels, threshold);
+    let present: HashSet<&str> = outcome
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.id.as_str())
+        .collect();
+    let mut entity_types: HashMap<&str, EntityType> = HashMap::new();
+    for record in cohorts.iter().flat_map(|cohort| &cohort.records) {
+        if let Record::Link {
+            a,
+            a_type,
+            b,
+            b_type,
+            ..
+        } = record
+        {
+            entity_types.insert(a.as_str(), *a_type);
+            entity_types.insert(b.as_str(), *b_type);
+        }
+    }
+    let mut missing_labeled_nodes = 0usize;
+    for (id, actual) in &labels {
+        if present.contains(id.as_str()) {
+            continue;
+        }
+        // A missing node cannot be a positive prediction. Metabolic pruning must
+        // count as a miss for a planted member and as a true negative for a clean
+        // entity, rather than removing the label from the denominator.
+        missing_labeled_nodes += 1;
+        overall.observe(false, *actual);
+        let entity_type = entity_types
+            .get(id.as_str())
+            .map(|t| t.as_str())
+            .unwrap_or("Unknown");
+        by_type
+            .entry(entity_type.to_string())
+            .or_default()
+            .observe(false, *actual);
+    }
 
     // Map every innocent-group member to its kind, so a false positive can be
     // attributed to the legitimate pattern that produced it.
@@ -324,6 +365,7 @@ pub fn node_metrics(
             overall,
             by_type,
             needs_review: outcome.nodes_needing_review(),
+            missing_labeled_nodes,
             false_positives_by_innocent_kind: fp_by_kind,
             false_positives_unaffiliated: fp_unaffiliated,
         },
@@ -431,7 +473,10 @@ pub fn ring_metrics(cohorts: &[Cohort], outcome: &RunOutcome, threshold: f32) ->
             matched += 1;
         }
         let core = &ring_cores[ri];
-        let snaps: Vec<&NodeSnapshot> = core.iter().filter_map(|id| by_id.get(id).copied()).collect();
+        let snaps: Vec<&NodeSnapshot> = core
+            .iter()
+            .filter_map(|id| by_id.get(id).copied())
+            .collect();
         let max_conf = snaps.iter().map(|s| s.confidence).fold(0.0f32, f32::max);
         let mean_conf = if snaps.is_empty() {
             0.0
@@ -475,10 +520,7 @@ pub fn ring_metrics(cohorts: &[Cohort], outcome: &RunOutcome, threshold: f32) ->
             max_confidence: max_conf,
             mean_confidence: mean_conf,
             hard_evidence_hops: hops,
-            members_flagged: snaps
-                .iter()
-                .filter(|s| s.confidence >= threshold)
-                .count(),
+            members_flagged: snaps.iter().filter(|s| s.confidence >= threshold).count(),
             members_hitting_cap: snaps.iter().filter(|s| s.hit_diagnosis_cap).count(),
             members_needing_review: snaps.iter().filter(|s| s.needs_review).count(),
         });
@@ -565,10 +607,10 @@ fn last_hops(s: &NodeSnapshot) -> Option<u8> {
 /// Connected components of the subgraph induced by flagged nodes.
 ///
 /// Edges come from each snapshot's own edge list — the node's view of itself —
-/// which is the only adjacency information that exists in this system. Implicit
-/// edges proposed by the reorganizer are included: if the reorganizer's
-/// hypothesis is what connects two halves of a ring, that is a detection it
-/// contributed to, and excluding it would understate the mechanism.
+/// which is the only adjacency information that exists in this system. Only observed
+/// entity relations join components here (`Implicit` behavioral hypotheses and
+/// `Related` memory edges are excluded so cross-cohort similarity hypotheses do not
+/// glue independent rings and innocent groups into one giant component).
 ///
 /// The graph is treated as undirected. Both endpoints of an edge hold their own
 /// copy and the two copies can briefly disagree, so a one-sided edge still joins
@@ -587,6 +629,9 @@ pub fn flagged_components(snapshots: &[NodeSnapshot], threshold: f32) -> Vec<BTr
         }
         adj.entry(&s.id).or_default();
         for e in &s.edges {
+            if matches!(e.kind, EdgeType::Implicit | EdgeType::Related) {
+                continue;
+            }
             if let Some(&peer) = flagged.get(&e.target) {
                 adj.entry(&s.id).or_default().push(peer);
                 adj.entry(peer).or_default().push(&s.id);
@@ -666,10 +711,7 @@ pub fn split_shape(cohorts: &[Cohort]) -> SplitShape {
         rings_by_kind: by_kind,
         dark_rings: rings.iter().filter(|r| !r.has_hard_evidence).count(),
         innocent_groups: innocents.len(),
-        innocent_groups_with_chargeback: innocents
-            .iter()
-            .filter(|g| g.has_hard_evidence)
-            .count(),
+        innocent_groups_with_chargeback: innocents.iter().filter(|g| g.has_hard_evidence).count(),
         innocent_users: innocents.iter().map(|g| g.users.len()).sum(),
     }
 }
@@ -729,6 +771,37 @@ mod tests {
         snap(id, EntityType::User, confidence)
     }
 
+    #[test]
+    fn a_pruned_labeled_node_stays_in_the_confusion_denominator() {
+        let mut cohorts = cohort(Vec::new(), &[]);
+        cohorts[0].labels.insert("pruned-member".into(), true);
+        cohorts[0].labels.insert("pruned-clean".into(), false);
+        cohorts[0].records = vec![
+            Record::Link {
+                a: "pruned-member".into(),
+                a_type: EntityType::User,
+                b: "device-a".into(),
+                b_type: EntityType::Device,
+                kind: EdgeType::UsedDevice,
+            },
+            Record::Link {
+                a: "pruned-clean".into(),
+                a_type: EntityType::User,
+                b: "device-b".into(),
+                b_type: EntityType::Device,
+                kind: EdgeType::UsedDevice,
+            },
+        ];
+
+        let (metrics, unlabeled) = node_metrics(&cohorts, &outcome(Vec::new()), 0.46);
+        assert_eq!(metrics.missing_labeled_nodes, 2);
+        assert_eq!(metrics.overall.total(), 2);
+        assert_eq!(metrics.overall.fn_, 1);
+        assert_eq!(metrics.overall.tn, 1);
+        assert_eq!(metrics.by_type["User"].total(), 2);
+        assert_eq!(unlabeled, 0);
+    }
+
     /// Adds the edge to `from` only. One-sided on purpose: both endpoints
     /// normally hold their own copy, and `flagged_components` is documented to
     /// join the component from either side alone.
@@ -765,6 +838,7 @@ mod tests {
         };
         RunOutcome {
             snapshots,
+            pre_metabolism_snapshots: None,
             stats: RegistryStats {
                 live_nodes: 0,
                 spawned: 0,
@@ -778,6 +852,7 @@ mod tests {
             },
             structure: timing,
             evidence: timing,
+            metabolism: None,
             links_applied: 0,
             links_rejected: 0,
             signals_applied: 0,
@@ -825,7 +900,11 @@ mod tests {
         // MIN_COMPONENT guard is what keeps it unreachable if a two-user ring
         // kind is ever added.
         let cohorts = cohort(vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])], &[]);
-        let m = ring_metrics(&cohorts, &outcome(vec![user("u1", 0.9), user("u2", 0.1)]), 0.55);
+        let m = ring_metrics(
+            &cohorts,
+            &outcome(vec![user("u1", 0.9), user("u2", 0.1)]),
+            0.55,
+        );
 
         assert_eq!(m.matched, 0, "one node out of two is not the ring");
         assert_eq!(m.detected_components, 0);
@@ -893,7 +972,10 @@ mod tests {
         // component would depress overlap for reasons unrelated to whether the
         // ring was found — here 2/3 instead of 1.0, turning a clean hit into a
         // miss.
-        let cohorts = cohort(vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])], &["t1"]);
+        let cohorts = cohort(
+            vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])],
+            &["t1"],
+        );
         let mut tx = snap("t1", EntityType::Transaction, 0.9);
         link(&mut tx, "u1");
         let mut u2 = user("u2", 0.9);
@@ -956,7 +1038,10 @@ mod tests {
         // this asserts the two cannot disagree — plus that the range is
         // non-empty, since an empty sweep would make `select_threshold` fall
         // through to its default rather than fail.
-        assert!(sweep_start_pct() <= SWEEP_END_PCT, "the sweep range is empty");
+        assert!(
+            sweep_start_pct() <= SWEEP_END_PCT,
+            "the sweep range is empty"
+        );
         for pct in sweep_start_pct()..=SWEEP_END_PCT {
             let t = pct as f32 / 100.0;
             assert!(
@@ -971,7 +1056,10 @@ mod tests {
         // Both ring members at 0.9 and one clean user at 0.1, so F1 is 1.0
         // across the whole sweep. A higher threshold with equal F1 is a narrower
         // net for no measured gain, so the lowest is the honest pick.
-        let cohorts = cohort(vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])], &["c1"]);
+        let cohorts = cohort(
+            vec![ring("r1", RingKind::SharedDevice, &["u1", "u2"])],
+            &["c1"],
+        );
         let out = outcome(vec![user("u1", 0.9), user("u2", 0.9), user("c1", 0.1)]);
         let choice = select_threshold(&TuningSplit(cohorts), &out);
 
@@ -1014,7 +1102,8 @@ mod tests {
 
     #[test]
     fn jaccard_is_bounded_and_never_underflows() {
-        let set = |ids: &[&str]| -> BTreeSet<NodeId> { ids.iter().map(|s| s.to_string()).collect() };
+        let set =
+            |ids: &[&str]| -> BTreeSet<NodeId> { ids.iter().map(|s| s.to_string()).collect() };
         assert_eq!(jaccard(&set(&["a", "b"]), &set(&["a", "b"])), 1.0);
         assert_eq!(jaccard(&set(&["a"]), &set(&["b"])), 0.0);
         assert_eq!(jaccard(&set(&[]), &set(&[])), 0.0);

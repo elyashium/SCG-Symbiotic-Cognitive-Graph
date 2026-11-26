@@ -239,6 +239,7 @@ impl CognitiveNode {
 
     async fn handle(&mut self, ev: Event) -> Flow {
         let before = self.confidence;
+        let before_hops = self.hard_evidence_hops();
         let mut note: Option<String> = None;
         let mut structural_change = false;
         // Whether this event is the kind that could justify spending a scoring
@@ -278,7 +279,16 @@ impl CognitiveNode {
                 self.disclosures.remove(peer);
                 if self.edges.len() != n {
                     structural_change = true;
-                    note = Some(format!("dropped {} edge(s) to {peer}", n - self.edges.len()));
+                    // Re-evaluate if a scored node lost a neighbour: if that neighbour
+                    // carried the only hard-evidence path, the node must drop below
+                    // `UNCORROBORATED_CEILING` rather than holding stale suspicion.
+                    if self.node_type.is_scored() && self.confidence > 0.0 {
+                        gate_eligible = true;
+                    }
+                    note = Some(format!(
+                        "dropped {} edge(s) to {peer}",
+                        n - self.edges.len()
+                    ));
                 }
                 self.touch();
             }
@@ -287,6 +297,7 @@ impl CognitiveNode {
                 neighbor,
                 new_confidence,
                 depth,
+                score_eligible,
                 disclosed,
             } => {
                 self.neighbor_beliefs
@@ -294,8 +305,12 @@ impl CognitiveNode {
                 self.disclosures.insert(neighbor.clone(), *disclosed);
                 self.touch();
                 next_depth = depth.saturating_add(1);
-                if *depth >= self.cfg.max_propagation_depth {
-                    note = Some(format!("cascade depth cap {depth} reached; not re-thinking"));
+                if !score_eligible {
+                    note = Some("cached propagated decay; scoring suppressed".into());
+                } else if *depth >= self.cfg.max_propagation_depth {
+                    note = Some(format!(
+                        "cascade depth cap {depth} reached; not re-thinking"
+                    ));
                 } else {
                     gate_eligible = true;
                 }
@@ -368,9 +383,7 @@ impl CognitiveNode {
                 } else if already {
                     note = Some("related edge suppressed: already connected".into());
                 } else if related_count >= self.cfg.memory.max_related_per_node {
-                    note = Some(format!(
-                        "related edge suppressed: at cap ({related_count})"
-                    ));
+                    note = Some(format!("related edge suppressed: at cap ({related_count})"));
                 } else {
                     self.edges
                         .push(Edge::related(neighbor.clone(), *similarity));
@@ -466,6 +479,8 @@ impl CognitiveNode {
 
         // --- consequences -----------------------------------------------------
         let delta = self.confidence - before;
+        let hops_changed = self.hard_evidence_hops() != before_hops;
+        let score_eligible = !matches!(&ev, Event::MetabolicTick);
 
         if structural_change {
             self.push_embedding();
@@ -478,7 +493,12 @@ impl CognitiveNode {
                 after: self.confidence,
                 cause: ev.label(),
             });
-            self.propagate(next_depth);
+            self.propagate(next_depth, score_eligible);
+        } else if hops_changed {
+            // Even when confidence didn't move past epsilon, a changed provenance hop
+            // count (e.g. a hard-signal node departed) must propagate so peers drop
+            // stale corroboration instead of counting to infinity.
+            self.propagate(next_depth, score_eligible);
         }
 
         let worth_recording = opened
@@ -598,50 +618,70 @@ impl CognitiveNode {
         record
     }
 
-    fn propagate(&self, depth: u8) {
+    fn propagate(&self, depth: u8, score_eligible: bool) {
         if depth > self.cfg.max_propagation_depth {
             return;
         }
-        let disclosed = self.disclosure();
         let mut seen: HashSet<&str> = HashSet::new();
         for edge in &self.edges {
             if !seen.insert(edge.target.as_str()) {
                 continue;
             }
+            let disclosed = self.disclosure_for(&edge.target);
             self.registry.send(
                 &edge.target,
                 Message::Event(Event::NeighborConfidenceChanged {
                     neighbor: self.id.clone(),
                     new_confidence: self.confidence,
                     depth,
+                    score_eligible,
                     disclosed,
                 }),
             );
         }
     }
 
-    /// What this node volunteers about itself. See `NeighborDisclosure`.
-    fn disclosure(&self) -> NeighborDisclosure {
+    fn has_observed_edge_to(&self, peer: &str) -> bool {
+        self.edges
+            .iter()
+            .any(|e| e.target == peer && !matches!(e.kind, EdgeType::Implicit | EdgeType::Related))
+    }
+
+    /// What this node volunteers about a neighbour, using split-horizon hop provenance.
+    ///
+    /// Excludes `target` when computing `hard_evidence_hops` so a node never echoes a
+    /// neighbour's own corroboration back to it (preventing count-to-infinity when the
+    /// originating hard-signal node leaves).
+    fn disclosure_for(&self, target: &str) -> NeighborDisclosure {
         NeighborDisclosure {
             entity_type: self.node_type,
             fan_in_users: self.fan_in().users,
             hard_signals: self.hard_signals.len(),
-            hard_evidence_hops: self.hard_evidence_hops(),
+            hard_evidence_hops: self.hard_evidence_hops_excluding(Some(target)),
         }
     }
 
     /// Hops from here to the nearest hard signal this node knows of.
     ///
     /// Zero if it holds one itself, otherwise one more than the closest any
-    /// neighbour has disclosed. Computed only from the node's own state and its
-    /// cached disclosures, so it stays inside the locality rule.
+    /// observed neighbour has disclosed (bounded strictly below
+    /// `CORROBORATION_HORIZON`). `Implicit` hypothesis edges never transmit hard
+    /// evidence corroboration — otherwise an unverified reorganizer link would bypass
+    /// `UNCORROBORATED_CEILING` across unrelated groups.
     fn hard_evidence_hops(&self) -> Option<u8> {
+        self.hard_evidence_hops_excluding(None)
+    }
+
+    fn hard_evidence_hops_excluding(&self, exclude: Option<&str>) -> Option<u8> {
         if !self.hard_signals.is_empty() {
             return Some(0);
         }
         self.disclosures
-            .values()
-            .filter_map(|d| d.hard_evidence_hops)
+            .iter()
+            .filter(|(peer, _)| exclude.is_none_or(|ex| peer.as_str() != ex))
+            .filter(|(peer, _)| self.has_observed_edge_to(peer))
+            .filter_map(|(_, d)| d.hard_evidence_hops)
+            .filter(|&h| h < crate::scorer::CORROBORATION_HORIZON)
             .min()
             .map(|h| h.saturating_add(1))
     }
@@ -674,7 +714,9 @@ impl CognitiveNode {
     fn build_context(&self, trigger: &Event) -> ScoringContext {
         let mut edge_histogram: BTreeMap<String, usize> = BTreeMap::new();
         for e in &self.edges {
-            *edge_histogram.entry(e.kind.as_str().to_string()).or_insert(0) += 1;
+            *edge_histogram
+                .entry(e.kind.as_str().to_string())
+                .or_insert(0) += 1;
         }
 
         let mut neighbors: Vec<NeighborRef> = Vec::with_capacity(self.edges.len());
@@ -686,11 +728,7 @@ impl CognitiveNode {
             neighbors.push(NeighborRef {
                 id: e.target.clone(),
                 entity_type: e.target_type,
-                belief: self
-                    .neighbor_beliefs
-                    .get(&e.target)
-                    .copied()
-                    .unwrap_or(0.0),
+                belief: self.neighbor_beliefs.get(&e.target).copied().unwrap_or(0.0),
                 via: e.kind,
                 fan_in_users: self.disclosures.get(&e.target).map(|d| d.fan_in_users),
             });
@@ -738,13 +776,25 @@ impl CognitiveNode {
         // carry no information. Not reporting one at all is the stronger guarantee:
         // it cannot be undone by someone relaxing a filter downstream. Content
         // similarity is answered by `memory::MemoryIndex` over a different vector.
-        if self.node_type == EntityType::Memory {
+        if self.node_type == EntityType::Memory || self.node_type == EntityType::Transaction {
+            return;
+        }
+        // Only index hubs and evidenced actors in the structural reorganizer.
+        // Indexing every single-account private device/card/user floods the sweep with
+        // near-identical degree-1/degree-4 vectors and manufactures cross-cohort noise.
+        let fan = self.fan_in();
+        let notable = match self.node_type {
+            EntityType::Device | EntityType::Card | EntityType::Ip => fan.users >= 2,
+            EntityType::User => !self.hard_signals.is_empty(),
+            EntityType::Transaction | EntityType::Memory => false,
+        };
+        if !notable {
             return;
         }
         let vector = structural_embedding(
             self.node_type,
             &self.edges,
-            self.fan_in(),
+            fan,
             self.hard_signals.len(),
             self.created.elapsed().as_secs_f32(),
         );
@@ -782,10 +832,7 @@ impl CognitiveNode {
             // Storing text on a `User` would put its chunks into retrieval results
             // and its fraud belief into a document answer. The two subsystems share
             // a graph, not a node.
-            Some(format!(
-                "{} is not a memory node",
-                self.node_type.as_str()
-            ))
+            Some(format!("{} is not a memory node", self.node_type.as_str()))
         } else if chunk.text.is_empty() {
             Some("chunk has no text".into())
         } else if chunk.vector.is_empty() {
@@ -814,9 +861,8 @@ impl CognitiveNode {
             None
         };
 
-        let refusal = refusal.or_else(|| {
-            (held >= cap).then(|| format!("node is full at {held} chunks"))
-        });
+        let refusal =
+            refusal.or_else(|| (held >= cap).then(|| format!("node is full at {held} chunks")));
 
         let outcome = match refusal {
             Some(reason) => StoreResult::Rejected {

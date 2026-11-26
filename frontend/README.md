@@ -8,18 +8,31 @@ cargo run -p scg-server           # terminal 1
 cd frontend && npm install && npm run dev   # terminal 2, then open http://localhost:5173
 ```
 
-## Status: never built
+## Status: built and smoke-tested
 
-`npm install` has never been run in this repository, so this directory has never been
-type-checked or bundled. It is written to compile, not observed to. If a first
-`npm run typecheck` fails, the overwhelmingly likely place is the `vis-network` options
-object in `src/GraphCanvas.tsx` — that library's TypeScript definitions are strict about
-the shape of nested option groups (`physics.barnesHut`, `edges.smooth`,
-`nodes.shapeProperties`), and a mismatch there is a one-line fix, not a design problem.
-The `Network` constructor takes `Options`, so the fastest way through is to annotate the
-literal and let the compiler name the offending key.
+`npm install`, `npm run typecheck`, and `npm run build` all pass. `node
+scripts/dashboard-smoke.mjs` then drives headless Edge against the dev server through all six
+scenarios and the memory-to-action workflow. It checks that the household signal stays localized,
+waits for the twin-ring reorganizer sweep, verifies review-only inference for every malformed-path
+node, and fails on console errors or failed requests. Existing captures are `docs/dashboard.png` (sharded ring) and
+`docs/dashboard-malformed.png` (the review path).
 
-Everything else here is ordinary React with hand-written types.
+The build emits one warning: the JavaScript chunk is 808.22 kB, over Vite's 500 kB
+advisory. That is a bundle-size warning, not a runtime failure; `vis-network` is the bulk of
+it. If it ever matters, the fix is a dynamic import of the canvas, not a different graph
+library.
+
+The dashboard includes a **Graph memory & agents** card for document ingestion, bounded
+agent questions, generation-backed fact suggestions, and the offline deterministic action scan.
+Selected facts must cite a stored chunk and name a subject that appears in the excerpt. Node
+detail shows stored memory chunks; agent answers show source IDs,
+reasoner identity, child count, and a coordination trace. With the default
+`extractive-no-model` reasoner, child count is normally zero; pass
+`--agent-reasoner <spec>` to `scg-server` to enable a planning model.
+
+The one thing that is still only reasoned about is the `vis-network` options object in
+`src/GraphCanvas.tsx`: its types are strict about nested option groups, but the typecheck
+passes, so a future mismatch will be a compile error rather than a demo surprise.
 
 ## What it reads, and when
 
@@ -111,7 +124,7 @@ plausible-looking 0.0. They are not an evaluation.
 | file | what it is |
 | --- | --- |
 | `src/types.ts` | hand-written mirrors of the server's response types; `crates/scg-server/src/api.rs` is the authority |
-| `src/api.ts` | the eight endpoints, and an `ApiError` that carries the server's `hint` |
+| `src/api.ts` | the sixteen endpoints, including memory, candidate extraction, knowledge facts, deterministic solver proposals, approval, and local simulation, plus an `ApiError` that carries the server's `hint` |
 | `src/useStream.ts` | one websocket, backoff reconnect, frames dispatched on `type` |
 | `src/graphState.ts` | the reducer for one frame, and the snapshot loader |
 | `src/GraphCanvas.tsx` | `vis-network`, mutated by signature-diff so the layout does not reset per event |

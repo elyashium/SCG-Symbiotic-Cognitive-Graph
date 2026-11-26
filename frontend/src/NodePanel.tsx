@@ -159,7 +159,7 @@ export function NodePanel({ nodeId, revision, onClose }: NodePanelProps) {
         <h3>Edges ({s.edges.length})</h3>
         <ul className="rows">
           {s.edges.map((e) => (
-            <li key={`${e.kind}:${e.target}`} className={e.similarity !== null ? "implicit" : ""}>
+            <li key={`${e.kind}:${e.target}`} className={e.kind === "Implicit" ? "implicit" : ""}>
               <code>{e.target}</code>
               <span className="dim">
                 {e.kind} · w {e.weight.toFixed(2)}
@@ -170,6 +170,24 @@ export function NodePanel({ nodeId, revision, onClose }: NodePanelProps) {
           {s.edges.length === 0 && <li className="dim">none</li>}
         </ul>
       </section>
+
+      {s.entity_type === "Memory" && (
+        <section>
+          <h3>Stored text ({s.chunks.length} chunks)</h3>
+          <ul className="rows memory-chunks">
+            {s.chunks.map((chunk) => (
+              <li key={chunk.id} className="memory-chunk">
+                <div className="memory-chunk-meta">
+                  <code>{chunk.id}</code>
+                  <span className="dim">{chunk.chars} chars</span>
+                </div>
+                <p>{chunk.text}</p>
+              </li>
+            ))}
+            {s.chunks.length === 0 && <li className="dim">no stored text</li>}
+          </ul>
+        </section>
+      )}
 
       <section>
         <h3>Neighbour beliefs ({beliefs.length})</h3>

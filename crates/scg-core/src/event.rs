@@ -38,6 +38,9 @@ pub enum Event {
         neighbor: NodeId,
         new_confidence: f32,
         depth: u8,
+        /// Decay updates keep neighbour caches current but are not new evidence
+        /// and must not reopen expensive scoring at every node they reach.
+        score_eligible: bool,
         disclosed: NeighborDisclosure,
     },
     /// Externally-supplied evidence: a chargeback, an analyst report.
@@ -181,7 +184,12 @@ impl std::fmt::Debug for Message {
                 reply.is_some()
             ),
             Message::Retrieve { query, .. } => {
-                write!(f, "Message::Retrieve(k={}, dim={})", query.k, query.vector.len())
+                write!(
+                    f,
+                    "Message::Retrieve(k={}, dim={})",
+                    query.k,
+                    query.vector.len()
+                )
             }
             Message::Shutdown => write!(f, "Message::Shutdown"),
         }

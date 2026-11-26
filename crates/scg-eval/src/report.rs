@@ -13,7 +13,7 @@
 //!   limitation found by a judge is a credibility problem.
 
 use crate::dataset::GenConfig;
-use crate::harness::{PhaseTiming, RunOutcome};
+use crate::harness::{MetabolismTiming, PhaseTiming, RunOutcome};
 use crate::metrics::{NodeMetrics, RingMetrics, SplitShape, ThresholdChoice};
 use scg_core::{EngineConfig, RegistryStats, CORROBORATION_HORIZON, UNCORROBORATED_CEILING};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,7 @@ pub struct RunSummary {
     pub settled: bool,
     pub structure: PhaseSummary,
     pub evidence: PhaseSummary,
+    pub metabolism: Option<MetabolismSummary>,
     pub stats: RegistryStats,
     pub links_applied: usize,
     pub links_rejected: usize,
@@ -58,12 +59,42 @@ pub struct RunSummary {
     pub nodes_needing_review: usize,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MetabolismSummary {
+    pub observation_ms: u128,
+    pub settled: bool,
+    pub quiesce_ms: u128,
+    pub peak_in_flight: usize,
+    pub residual_in_flight: usize,
+    pub diagnoses: u64,
+    pub messages: u64,
+    pub decayed_nodes: usize,
+    pub pruned: u64,
+}
+
+impl From<&MetabolismTiming> for MetabolismSummary {
+    fn from(m: &MetabolismTiming) -> Self {
+        Self {
+            observation_ms: m.observation.as_millis(),
+            settled: m.quiesce.settled,
+            quiesce_ms: m.quiesce.elapsed.as_millis(),
+            peak_in_flight: m.quiesce.peak_in_flight,
+            residual_in_flight: m.quiesce.residual_in_flight,
+            diagnoses: m.diagnoses,
+            messages: m.messages,
+            decayed_nodes: m.decayed_nodes,
+            pruned: m.pruned,
+        }
+    }
+}
+
 impl From<&RunOutcome> for RunSummary {
     fn from(r: &RunOutcome) -> Self {
         RunSummary {
             settled: r.settled(),
             structure: (&r.structure).into(),
             evidence: (&r.evidence).into(),
+            metabolism: r.metabolism.as_ref().map(Into::into),
             stats: r.stats,
             links_applied: r.links_applied,
             links_rejected: r.links_rejected,
@@ -82,6 +113,12 @@ pub struct EvalReport {
     /// 2024 and would make this struct a migration blocker for no reason.
     pub dataset: GenConfig,
     pub engine: EngineConfig,
+    /// The threshold-selection run intentionally uses this non-stressed config,
+    /// even when the held-out run measures compressed decay.
+    pub tuning_engine: EngineConfig,
+    pub metabolism_stress: bool,
+    pub heldout_pre_metabolism_nodes: Option<NodeMetrics>,
+    pub heldout_pre_metabolism_rings: Option<RingMetrics>,
     pub tuning_shape: SplitShape,
     pub heldout_shape: SplitShape,
     pub threshold: ThresholdChoice,
@@ -115,7 +152,11 @@ fn pct(x: Option<f64>) -> String {
 
 fn rule(w: &mut String, title: &str) {
     let _ = writeln!(w);
-    let _ = writeln!(w, "── {title} {}", "─".repeat(64usize.saturating_sub(title.len())));
+    let _ = writeln!(
+        w,
+        "── {title} {}",
+        "─".repeat(64usize.saturating_sub(title.len()))
+    );
 }
 
 pub fn render(r: &EvalReport) -> String {
@@ -146,6 +187,28 @@ pub fn render(r: &EvalReport) -> String {
         yes_no(r.tuning_run.settled),
         yes_no(r.heldout_run.settled)
     );
+    if r.metabolism_stress {
+        let _ = writeln!(
+            w,
+            "threshold tuning metabolism     : baseline ({:?} tick)",
+            r.tuning_engine.metabolism.tick
+        );
+        match &r.heldout_run.metabolism {
+            Some(m) => {
+                let _ = writeln!(
+                    w,
+                    "held-out metabolism observation : {} ms; settled {}; {} nodes decayed; {} pruned",
+                    m.observation_ms,
+                    yes_no(m.settled),
+                    m.decayed_nodes,
+                    m.pruned
+                );
+            }
+            None => {
+                let _ = writeln!(w, "held-out metabolism observation : missing");
+            }
+        }
+    }
     if !r.heldout_run.settled {
         let _ = writeln!(
             w,
@@ -188,7 +251,11 @@ pub fn render(r: &EvalReport) -> String {
         "labeled nodes {}  ({} planted as ring members)",
         s.nodes_labeled, s.fraud_nodes
     );
-    let _ = writeln!(w, "rings {}   of which no evidence anywhere: {}", s.rings, s.dark_rings);
+    let _ = writeln!(
+        w,
+        "rings {}   of which no evidence anywhere: {}",
+        s.rings, s.dark_rings
+    );
     for (k, n) in &s.rings_by_kind {
         let _ = writeln!(w, "  {k:<16} {n}");
     }
@@ -213,6 +280,27 @@ pub fn render(r: &EvalReport) -> String {
         frac(c.recall()),
         frac(c.f1())
     );
+    if let (Some(before_nodes), Some(before_rings)) = (
+        &r.heldout_pre_metabolism_nodes,
+        &r.heldout_pre_metabolism_rings,
+    ) {
+        let _ = writeln!(
+            w,
+            "before decay window: node recall {} / F1 {}; ring recall all {} / addressable {}",
+            frac(before_nodes.overall.recall()),
+            frac(before_nodes.overall.f1()),
+            pct(before_rings.recall_all),
+            pct(before_rings.recall_addressable)
+        );
+        let _ = writeln!(
+            w,
+            "after decay window : node recall {} / F1 {}; ring recall all {} / addressable {}",
+            frac(c.recall()),
+            frac(c.f1()),
+            pct(r.heldout_rings.recall_all),
+            pct(r.heldout_rings.recall_addressable)
+        );
+    }
     let _ = writeln!(
         w,
         "tp {}  fp {}  fn {}  tn {}   (of {} labeled nodes)",
@@ -221,6 +309,11 @@ pub fn render(r: &EvalReport) -> String {
         c.fn_,
         c.tn,
         c.total()
+    );
+    let _ = writeln!(
+        w,
+        "labeled nodes absent from final graph: {} (counted as unflagged)",
+        r.heldout_nodes.missing_labeled_nodes
     );
     let _ = writeln!(w, "by entity type:");
     let _ = writeln!(
@@ -297,6 +390,10 @@ pub fn render(r: &EvalReport) -> String {
          matched a planted ring)",
         pct(rm.component_precision)
     );
+    let _ = writeln!(
+        w,
+        "component topology                      : observed explicit edges only; Implicit and Related edges excluded"
+    );
     let _ = writeln!(w, "by ring kind:");
     let _ = writeln!(
         w,
@@ -367,7 +464,11 @@ pub fn render(r: &EvalReport) -> String {
             let _ = writeln!(w, "      cause: {cause}");
         }
         if missed.len() > 40 {
-            let _ = writeln!(w, "  ... and {} more (see --json for all)", missed.len() - 40);
+            let _ = writeln!(
+                w,
+                "  ... and {} more (see --json for all)",
+                missed.len() - 40
+            );
         }
     }
 
@@ -431,6 +532,14 @@ pub fn render(r: &EvalReport) -> String {
         hr.evidence.messages,
         hr.evidence.peak_in_flight
     );
+    if let Some(m) = &hr.metabolism {
+        let _ = writeln!(
+            w,
+            "phase 3, metabolism: {:>6} ms observe + {:>6} ms settle   {:>7} diagnoses  \
+             {:>8} messages  pruned {}",
+            m.observation_ms, m.quiesce_ms, m.diagnoses, m.messages, m.pruned
+        );
+    }
     let _ = writeln!(
         w,
         "  ^ phase 1 builds the whole graph with no evidence in it. Diagnoses there \
@@ -450,21 +559,22 @@ pub fn render(r: &EvalReport) -> String {
     // the warning is conditioned on the tick that was actually configured rather
     // than on the count alone. Counts metabolic prunes only; a graph reset between
     // phases is not one.
-    let decay_expected = r.engine.metabolism.enabled
-        && r.engine.metabolism.tick < std::time::Duration::from_secs(60);
+    let stress_pruned = hr.metabolism.as_ref().map_or(0, |m| m.pruned);
     let _ = writeln!(
         w,
         "pruned by metabolism during the run : {}{}",
         hr.stats.pruned,
-        if hr.stats.pruned > 0 && !decay_expected {
+        if r.metabolism_stress && stress_pruned > 0 {
+            "   (observed during the held-out stress window)"
+        } else if r.metabolism_stress {
+            "   (decay ran; no node crossed the configured prune conditions)"
+        } else if hr.stats.pruned > 0 {
             "   <- unexpected; see below"
-        } else if decay_expected {
-            "   (decay compressed by --metabolism-stress; this is the measurement)"
         } else {
             ""
         }
     );
-    if hr.stats.pruned > 0 && !decay_expected {
+    if hr.stats.pruned > 0 && !r.metabolism_stress {
         let _ = writeln!(
             w,
             "  WARNING: metabolism collected {} node(s) mid-run on a {:?} tick, which \
@@ -513,7 +623,7 @@ pub fn render(r: &EvalReport) -> String {
         hr.stats.undeliverable,
         if hr.stats.undeliverable == 0 {
             ""
-        } else if decay_expected {
+        } else if r.metabolism_stress {
             "   (nodes leaving between lookup and send; expected while decay is compressed)"
         } else {
             "   <- with metabolism idle no node should have been leaving; a send \

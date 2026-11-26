@@ -76,8 +76,16 @@ async fn edge_addition_reaches_both_endpoints() {
     assert!(g.connect("user-a", "dev-a", EdgeType::UsedDevice));
     settle(&engine).await;
 
-    let user = engine.registry.inspect("user-a", false).await.expect("user");
-    let dev = engine.registry.inspect("dev-a", false).await.expect("device");
+    let user = engine
+        .registry
+        .inspect("user-a", false)
+        .await
+        .expect("user");
+    let dev = engine
+        .registry
+        .inspect("dev-a", false)
+        .await
+        .expect("device");
 
     // Each endpoint holds its own copy. There is no shared edge object.
     assert_eq!(user.edges.len(), 1);
@@ -168,7 +176,10 @@ async fn a_settled_graph_can_still_be_measured_after_a_reset() {
     build_ring(&engine, 6).await; // `settle` inside would fail on a stranded count
     let s = engine.registry.stats();
     assert_eq!(s.in_flight, 0);
-    assert_eq!(s.live_nodes, 8, "6 users + device + transaction, second pass");
+    assert_eq!(
+        s.live_nodes, 8,
+        "6 users + device + transaction, second pass"
+    );
     assert_eq!(
         s.pruned, 0,
         "shutdown is not a prune and must not be counted as one"
@@ -231,6 +242,145 @@ async fn a_prune_mid_cascade_still_leaves_the_graph_settleable() {
          in flight. Departing nodes dropped queued mail without accounting for it.",
         r.residual_in_flight
     );
+}
+
+#[tokio::test]
+async fn propagated_decay_updates_do_not_reopen_scoring() {
+    let cfg = EngineConfig {
+        metabolism: MetabolismConfig {
+            enabled: true,
+            tick: Duration::from_millis(20),
+            half_life: Duration::from_millis(150),
+            grace: Duration::from_millis(0),
+            prune_floor: 0.05,
+            prune_idle: Duration::from_secs(10),
+            prune_requires_peak: 0.5,
+        },
+        epistemic: EpistemicConfig {
+            enabled: false,
+            ..EpistemicConfig::default()
+        },
+        ..test_cfg()
+    };
+    let engine = Engine::start(
+        cfg,
+        Arc::new(AlwaysReviewScorer::new("decay propagation test")),
+    );
+    assert!(engine.graph.link(
+        "reported-user",
+        EntityType::User,
+        "shared-device",
+        EntityType::Device,
+        EdgeType::UsedDevice
+    ));
+    assert!(engine
+        .graph
+        .hard_signal("reported-user", HardSignalKind::ManualReport));
+    settle(&engine).await;
+    let diagnoses_before_decay = engine.registry.stats().diagnoses;
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let diagnoses_after_decay = engine.registry.stats().diagnoses;
+    assert_eq!(
+        diagnoses_after_decay, diagnoses_before_decay,
+        "metabolic confidence updates reached peers as fresh scoring triggers"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn metabolism_forgets_stale_evidence_in_mapped_domain_graphs() {
+    // The metabolism lifecycle is independent of the labels chosen for a domain:
+    // healthcare maps patients to User, cybersecurity maps hosts to Device, and
+    // supply-chain maps distributors to User. Each case carries the same generic
+    // external-report signal into a shared-resource graph.
+    let cases = [
+        (
+            "healthcare",
+            "patient-a",
+            EntityType::User,
+            "clinic-a",
+            EntityType::Device,
+            "patient-b",
+            EdgeType::UsedDevice,
+        ),
+        (
+            "cybersecurity",
+            "host-a",
+            EntityType::Device,
+            "jumpbox-a",
+            EntityType::Ip,
+            "host-b",
+            EdgeType::UsedIp,
+        ),
+        (
+            "supply-chain",
+            "distributor-a",
+            EntityType::User,
+            "warehouse-a",
+            EntityType::Device,
+            "distributor-b",
+            EdgeType::UsedDevice,
+        ),
+    ];
+
+    for (domain, subject, subject_type, resource, resource_type, peer, edge) in cases {
+        let cfg = EngineConfig {
+            metabolism: MetabolismConfig {
+                enabled: true,
+                tick: Duration::from_millis(20),
+                half_life: Duration::from_millis(30),
+                grace: Duration::from_millis(0),
+                prune_floor: 0.05,
+                prune_idle: Duration::from_millis(40),
+                prune_requires_peak: 0.5,
+            },
+            epistemic: EpistemicConfig {
+                enabled: false,
+                ..EpistemicConfig::default()
+            },
+            ..test_cfg()
+        };
+        // Keep scoring policy from refreshing the subject's belief; this test is
+        // specifically about metabolism's decay/prune lifecycle after the signal.
+        let engine = Engine::start(
+            cfg,
+            Arc::new(AlwaysReviewScorer::new("domain lifecycle test")),
+        );
+        assert!(engine
+            .graph
+            .link(subject, subject_type, resource, resource_type, edge));
+        assert!(engine
+            .graph
+            .link(peer, subject_type, resource, resource_type, edge));
+        assert!(engine
+            .graph
+            .hard_signal(subject, HardSignalKind::ManualReport));
+
+        for _ in 0..100 {
+            if engine.registry.inspect(subject, false).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            engine.registry.inspect(subject, false).await.is_none(),
+            "{domain}: stale externally reported subject was not pruned"
+        );
+        assert!(
+            engine.registry.stats().pruned > 0,
+            "{domain}: no prune occurred"
+        );
+        let settled = engine
+            .registry
+            .quiesce(Duration::from_millis(5), 6, Duration::from_secs(3))
+            .await;
+        assert!(
+            settled.settled,
+            "{domain}: graph did not settle: {settled:?}"
+        );
+        engine.shutdown().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +479,47 @@ async fn shared_infrastructure_alone_never_flags_anyone() {
     }
 }
 
+/// A private card is not a second shared instrument. The signal holder may be
+/// reviewed, but it must not make the household's tablet or other members look
+/// like a ring merely because they share hardware.
+#[tokio::test]
+async fn a_household_dispute_does_not_flag_the_shared_tablet_or_bystanders() {
+    let engine = Engine::start(test_cfg(), Arc::new(RuleScorer::new()));
+    let g = &engine.graph;
+    g.ensure_node("household-tablet", EntityType::Device);
+    for i in 0..3 {
+        let user = format!("family-{i}");
+        let card = format!("private-card-{i}");
+        g.ensure_node(&user, EntityType::User);
+        g.ensure_node(&card, EntityType::Card);
+        g.connect(&user, "household-tablet", EdgeType::UsedDevice);
+        g.connect(&user, &card, EdgeType::UsedCard);
+    }
+    g.hard_signal("family-1", HardSignalKind::Chargeback);
+    settle(&engine).await;
+
+    let snapshots = engine.registry.inspect_all(false).await;
+    let by_id = |id: &str| snapshots.iter().find(|snapshot| snapshot.id == id).unwrap();
+    assert!(
+        by_id("family-1").confidence >= 0.7,
+        "the hard signal remains visible"
+    );
+    for id in [
+        "household-tablet",
+        "family-0",
+        "family-2",
+        "private-card-0",
+        "private-card-1",
+        "private-card-2",
+    ] {
+        assert!(
+            by_id(id).confidence < 0.55,
+            "a single genuine dispute must not flag {id}: {:.3}",
+            by_id(id).confidence
+        );
+    }
+}
+
 #[tokio::test]
 async fn corroboration_hop_count_travels_outward_from_the_evidence() {
     let engine = Engine::start(test_cfg(), Arc::new(RuleScorer::new()));
@@ -356,7 +547,11 @@ async fn corroboration_hop_count_travels_outward_from_the_evidence() {
         .await
         .expect("user-2");
 
-    assert_eq!(hops(&txn), Some(0), "the node holding the chargeback is at 0");
+    assert_eq!(
+        hops(&txn),
+        Some(0),
+        "the node holding the chargeback is at 0"
+    );
     assert_eq!(hops(&dev), Some(1), "the shared device is one hop out");
     assert_eq!(hops(&far), Some(2), "a user of that device is two hops out");
 }
@@ -404,9 +599,7 @@ async fn a_scoring_call_cannot_blend_belief_below_the_evidence() {
     // strongest evidence the system accepts. Only decay may erode this.
     let engine = Engine::start(test_cfg(), Arc::new(RuleScorer::new()));
     engine.graph.ensure_node("cb", EntityType::Transaction);
-    engine
-        .graph
-        .hard_signal("cb", HardSignalKind::Chargeback);
+    engine.graph.hard_signal("cb", HardSignalKind::Chargeback);
     settle(&engine).await;
 
     let n = engine.registry.inspect("cb", true).await.expect("cb");
@@ -696,7 +889,10 @@ async fn reorganizer_proposes_an_implicit_edge_between_look_alike_nodes() {
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         if let Some(x) = engine.registry.inspect("dev-x", false).await {
-            if x.edges.iter().any(|e| e.is_implicit() && e.target == "dev-y") {
+            if x.edges
+                .iter()
+                .any(|e| e.is_implicit() && e.target == "dev-y")
+            {
                 linked = true;
                 break;
             }
@@ -708,8 +904,15 @@ async fn reorganizer_proposes_an_implicit_edge_between_look_alike_nodes() {
     );
 
     // Symmetry: both endpoints were told, so both hold the edge.
-    let y = engine.registry.inspect("dev-y", false).await.expect("dev-y");
-    assert!(y.edges.iter().any(|e| e.is_implicit() && e.target == "dev-x"));
+    let y = engine
+        .registry
+        .inspect("dev-y", false)
+        .await
+        .expect("dev-y");
+    assert!(y
+        .edges
+        .iter()
+        .any(|e| e.is_implicit() && e.target == "dev-x"));
 }
 
 #[tokio::test]
@@ -743,7 +946,10 @@ async fn reorganizer_respects_the_per_node_implicit_edge_cap() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     let d0 = engine.registry.inspect("d0", false).await.expect("d0");
     let implicit = d0.edges.iter().filter(|e| e.is_implicit()).count();
-    assert!(implicit <= 2, "cap of 2 exceeded: {implicit} implicit edges");
+    assert!(
+        implicit <= 2,
+        "cap of 2 exceeded: {implicit} implicit edges"
+    );
 }
 
 #[tokio::test]
@@ -793,7 +999,12 @@ fn vec_hot(dim: usize, hot: usize) -> Vec<f32> {
 }
 
 fn chunk_at(doc: &str, ordinal: usize, hot: usize) -> MemoryChunk {
-    MemoryChunk::new(doc, ordinal, format!("{doc} paragraph {ordinal}"), vec_hot(16, hot))
+    MemoryChunk::new(
+        doc,
+        ordinal,
+        format!("{doc} paragraph {ordinal}"),
+        vec_hot(16, hot),
+    )
 }
 
 /// Config for the memory tests: small caps so a bound can be reached in a few
@@ -934,9 +1145,16 @@ async fn a_full_node_is_passed_over_at_placement_and_keeps_its_text() {
 
     // The spilled chunk is still reachable *from* the full node by content, at
     // similarity 1.0 — the overflow left a trail rather than two unrelated islands.
-    let spill_snap = engine.registry.inspect(&spilled, false).await.expect("spill");
+    let spill_snap = engine
+        .registry
+        .inspect(&spilled, false)
+        .await
+        .expect("spill");
     assert!(
-        spill_snap.edges.iter().any(|e| e.target == elected && e.is_related()),
+        spill_snap
+            .edges
+            .iter()
+            .any(|e| e.target == elected && e.is_related()),
         "the new node should be linked to the one it overflowed from: {:?}",
         spill_snap.edges
     );
@@ -974,7 +1192,10 @@ async fn re_ingesting_a_document_reports_it_rather_than_doubling_the_corpus() {
             ref chunk_id,
             ref reason,
         } => {
-            assert_eq!(refused_by, &node_id, "the refusal must name the node holding it");
+            assert_eq!(
+                refused_by, &node_id,
+                "the refusal must name the node holding it"
+            );
             assert_eq!(chunk_id, "doc-a#0");
             assert_eq!(reason, DUPLICATE_CHUNK_REASON);
         }
@@ -988,7 +1209,11 @@ async fn re_ingesting_a_document_reports_it_rather_than_doubling_the_corpus() {
         1,
         "the duplicate must not have spawned a second node"
     );
-    let snap = engine.registry.inspect(&node_id, false).await.expect("node");
+    let snap = engine
+        .registry
+        .inspect(&node_id, false)
+        .await
+        .expect("node");
     assert_eq!(snap.chunks.len(), 1);
 
     let hits = g.retrieve(vec_hot(16, 1), 4, 3).await;
@@ -1035,19 +1260,33 @@ async fn a_related_edge_is_recorded_without_opening_the_scoring_gate() {
         .find(|e| e.target == b_node)
         .expect("the two nodes should be linked by content similarity");
     assert!(edge.is_related());
-    assert!(!edge.is_implicit(), "a content link must not be filed as a hypothesis about entities");
+    assert!(
+        !edge.is_implicit(),
+        "a content link must not be filed as a hypothesis about entities"
+    );
     assert_eq!(
         edge.weight, 0.0,
         "a content link between two paragraphs is not evidence about anybody"
     );
     assert!(edge.similarity.is_some_and(|s| s > 0.5 && s < 0.72));
     // Symmetric: both sides were told and each decided for itself.
-    assert!(b_snap.edges.iter().any(|e| e.target == a_node && e.is_related()));
+    assert!(b_snap
+        .edges
+        .iter()
+        .any(|e| e.target == a_node && e.is_related()));
 
     // The claim under test: no scoring call, on either side.
     for snap in [&a_snap, &b_snap] {
-        assert_eq!(snap.confidence, 0.0, "{} gained belief from a content edge", snap.id);
-        assert_eq!(snap.diagnoses, 0, "{} was scored because of a content edge", snap.id);
+        assert_eq!(
+            snap.confidence, 0.0,
+            "{} gained belief from a content edge",
+            snap.id
+        );
+        assert_eq!(
+            snap.diagnoses, 0,
+            "{} was scored because of a content edge",
+            snap.id
+        );
         assert!(
             snap.audit.iter().all(|e| !e.gate.opened),
             "{} opened the gate; a `Related` edge must not",
@@ -1104,13 +1343,21 @@ async fn an_entity_node_refuses_text_and_a_disabled_subsystem_says_so() {
     settle(&engine).await;
 
     // The refusal is audited, and it did not move belief or open the gate.
-    let snap = engine.registry.inspect("user-1", true).await.expect("user-1");
+    let snap = engine
+        .registry
+        .inspect("user-1", true)
+        .await
+        .expect("user-1");
     assert!(snap.chunks.is_empty());
     assert_eq!(snap.confidence, 0.0);
     let entry = snap
         .audit
         .iter()
-        .find(|e| e.note.as_deref().is_some_and(|n| n.contains("rejected doc-a#0")))
+        .find(|e| {
+            e.note
+                .as_deref()
+                .is_some_and(|n| n.contains("rejected doc-a#0"))
+        })
         .expect("the refusal should be on the record");
     assert!(!entry.gate.opened);
     assert_eq!(entry.confidence_before, entry.confidence_after);
@@ -1353,6 +1600,22 @@ fn the_same_context_clears_the_line_once_evidence_is_in_range() {
         via: EdgeType::Involved,
         fan_in_users: None,
     });
+    ctx.suspicious_neighbors.extend([
+        NeighborRef {
+            id: "member-a".into(),
+            entity_type: EntityType::User,
+            belief: 0.7,
+            via: EdgeType::UsedDevice,
+            fan_in_users: None,
+        },
+        NeighborRef {
+            id: "member-b".into(),
+            entity_type: EntityType::User,
+            belief: 0.65,
+            via: EdgeType::UsedDevice,
+            fan_in_users: None,
+        },
+    ]);
 
     let (without, _, _) = scored(&ctx);
     ctx.hard_evidence_hops = Some(1);
@@ -1404,12 +1667,48 @@ fn chargeback_plus_shared_device_clears_the_flag_line() {
         via: EdgeType::UsedDevice,
         fan_in_users: Some(5),
     });
+    ctx.suspicious_neighbors.push(NeighborRef {
+        id: "card".into(),
+        entity_type: EntityType::Card,
+        belief: 0.65,
+        via: EdgeType::UsedCard,
+        fan_in_users: Some(5),
+    });
     let (score, signals, why) = scored(&ctx);
     assert!(
         score > 0.5,
         "ring member should clear the line ({score:.3}: {why})"
     );
     assert!(signals.iter().any(|s| s.starts_with("contagion")));
+}
+
+#[test]
+fn a_private_card_does_not_count_as_a_second_shared_instrument() {
+    let mut ctx = ctx_fixture(EntityType::User);
+    ctx.hard_evidence_hops = Some(2);
+    ctx.suspicious_neighbors.push(NeighborRef {
+        id: "tablet".into(),
+        entity_type: EntityType::Device,
+        belief: 0.58,
+        via: EdgeType::UsedDevice,
+        fan_in_users: Some(3),
+    });
+    ctx.suspicious_neighbors.push(NeighborRef {
+        id: "private-card".into(),
+        entity_type: EntityType::Card,
+        belief: 0.0,
+        via: EdgeType::UsedCard,
+        fan_in_users: Some(1),
+    });
+
+    let (score, signals, _) = scored(&ctx);
+    assert!(
+        score < 0.55,
+        "one shared device and a private card scored {score:.3}"
+    );
+    assert!(!signals
+        .iter()
+        .any(|signal| signal.starts_with("multi_kind_overlap")));
 }
 
 #[test]

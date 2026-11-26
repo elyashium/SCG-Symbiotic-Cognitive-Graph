@@ -252,8 +252,7 @@ impl EmbedConfig {
         EmbedConfig {
             endpoint: OLLAMA_EMBED_ENDPOINT.to_string(),
             model: if model.is_empty() {
-                std::env::var(EMBED_MODEL_ENV)
-                    .unwrap_or_else(|_| DEFAULT_EMBED_MODEL.to_string())
+                std::env::var(EMBED_MODEL_ENV).unwrap_or_else(|_| DEFAULT_EMBED_MODEL.to_string())
             } else {
                 model.to_string()
             },

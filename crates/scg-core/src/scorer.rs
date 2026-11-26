@@ -222,7 +222,12 @@ fn strongest_fan_in(ctx: &ScoringContext) -> (f32, Option<String>) {
         let s = fan_in_suspicion(n.via, fan);
         if s > best {
             best = s;
-            source = Some(format!("{} disclosed fan-in {} via {}", n.id, fan, n.via.as_str()));
+            source = Some(format!(
+                "{} disclosed fan-in {} via {}",
+                n.id,
+                fan,
+                n.via.as_str()
+            ));
         }
     }
 
@@ -279,7 +284,9 @@ pub fn local_pressure(ctx: &ScoringContext, contagion_threshold: f32) -> (f32, S
             .iter()
             .filter(|n| n.belief >= contagion_threshold)
             .count();
-        reasons.push(format!("contagion {c:.2} ({hot} neighbor(s) over threshold)"));
+        reasons.push(format!(
+            "contagion {c:.2} ({hot} neighbor(s) over threshold)"
+        ));
     }
 
     let (fan, fan_src) = strongest_fan_in(ctx);
@@ -354,7 +361,10 @@ impl RuleScorer {
         // returned 0.0 because a NaN made every branch false" is precisely the
         // kind of invisible failure this system is supposed to make visible.
         if !ctx.current_confidence.is_finite()
-            || ctx.suspicious_neighbors.iter().any(|n| !n.belief.is_finite())
+            || ctx
+                .suspicious_neighbors
+                .iter()
+                .any(|n| !n.belief.is_finite())
         {
             return (
                 f32::NAN,
@@ -405,9 +415,17 @@ impl RuleScorer {
         // planted rings from the planted innocent overlaps, so it is the term that
         // most directly protects precision. Gated on there being some
         // corroborating belief nearby, so breadth alone is not an accusation.
+        // A User having a card edge is not evidence of a shared card. Count an
+        // instrument kind only when one of its adjacent infrastructure nodes has
+        // disclosed that at least three users share it. This keeps a household's
+        // private cards from turning its shared tablet into a multi-instrument ring.
         let kinds = [EdgeType::UsedDevice, EdgeType::UsedIp, EdgeType::UsedCard]
             .iter()
-            .filter(|k| ctx.edge_histogram.get(k.as_str()).copied().unwrap_or(0) > 0)
+            .filter(|kind| {
+                ctx.suspicious_neighbors.iter().any(|neighbor| {
+                    neighbor.via == **kind && neighbor.fan_in_users.is_some_and(|users| users >= 3)
+                })
+            })
             .count();
         if kinds >= 2 && c > 0.15 {
             score += 0.10 * (kinds - 1) as f32;
@@ -436,6 +454,29 @@ impl RuleScorer {
         if strong_implicit > 0 {
             score += (0.06 * strong_implicit as f32).min(0.15);
             signals.push(format!("implicit_to_suspect={strong_implicit}"));
+        }
+
+        // A chargeback on one account can raise its shared device even when the
+        // other accounts are innocent. Do not let that single source flag a
+        // many-user Device; require corroboration from at least two distinct user
+        // neighbours. Rings with genuinely shared instruments raise their other
+        // members through the multi-kind term above, while a household's private
+        // cards do not.
+        if ctx.entity_type == EntityType::Device
+            && ctx.fan_in.users >= 3
+            && ctx.hard_signals.is_empty()
+        {
+            let supporting_users = ctx
+                .suspicious_neighbors
+                .iter()
+                .filter(|neighbor| {
+                    neighbor.entity_type == EntityType::User && neighbor.belief >= 0.46
+                })
+                .count();
+            if supporting_users < 2 {
+                score = score.min(UNCORROBORATED_CEILING);
+                signals.push("single_account_signal_on_shared_device".into());
+            }
         }
 
         let score = clamp01(score);

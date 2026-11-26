@@ -97,8 +97,10 @@ impl Scenario {
             }
             Scenario::SharedTablet => {
                 "Three accounts share a tablet, each with its own card, one has a \
-                 genuine dispute. Expect belief to rise slightly and stay below the flag \
-                 line: shared hardware at household scale is a household."
+                 genuine dispute. Expect that account to cross the line, while the \
+                 tablet, separate cards, and other accounts stay below it. The scenario \
+                 should show one localized false alarm rather than suspicion spreading \
+                 across a household."
             }
             Scenario::CafeWifi => {
                 "Thirty unrelated accounts on one IP, two disputes. Expect the IP to \

@@ -103,8 +103,8 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     workers: usize,
 
-    /// Shorten metabolism's half-life so decay fires during the run. Measures
-    /// what forgiveness costs in recall.
+    /// Run a held-out decay window after the evidence cascade and report metrics
+    /// before and after it. Threshold tuning stays on baseline metabolism.
     #[arg(long)]
     metabolism_stress: bool,
 
@@ -159,7 +159,10 @@ async fn main() -> anyhow::Result<()> {
         heldout.cohorts().len()
     );
 
-    let engine_cfg = build_engine_config(&args);
+    // Threshold selection must run without compressed decay. Otherwise its score
+    // depends on replay duration as well as the flag threshold.
+    let tuning_engine_cfg = build_engine_config(&args, false);
+    let engine_cfg = build_engine_config(&args, args.metabolism_stress);
     let scorer = build_scorer(&args.scorer, args.workers)?;
     let scorer_name = scorer.name();
 
@@ -169,11 +172,12 @@ async fn main() -> anyhow::Result<()> {
     let tuning_run = harness::run_split(
         &t_links,
         &t_signals,
-        engine_cfg.clone(),
+        tuning_engine_cfg.clone(),
         scorer.clone(),
         // No audit log needed for a threshold sweep, and pulling one per node
         // would dominate the runtime for no benefit.
         false,
+        Duration::ZERO,
     )
     .await;
 
@@ -204,6 +208,11 @@ async fn main() -> anyhow::Result<()> {
         // The audit log is what lets the report state a cause for each miss
         // instead of speculating about one.
         true,
+        if args.metabolism_stress {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        },
     )
     .await;
 
@@ -211,11 +220,28 @@ async fn main() -> anyhow::Result<()> {
         metrics::node_metrics(heldout.cohorts(), &heldout_run, choice.threshold);
     let heldout_rings = metrics::ring_metrics(heldout.cohorts(), &heldout_run, choice.threshold);
     let (tuning_nodes, _) = metrics::node_metrics(tuning.cohorts(), &tuning_run, choice.threshold);
+    let pre_metabolism_metrics = heldout_run
+        .pre_metabolism_snapshots
+        .as_ref()
+        .map(|snapshots| {
+            let mut before_run = heldout_run.clone();
+            before_run.snapshots = snapshots.clone();
+            (
+                metrics::node_metrics(heldout.cohorts(), &before_run, choice.threshold).0,
+                metrics::ring_metrics(heldout.cohorts(), &before_run, choice.threshold),
+            )
+        });
+    let (heldout_pre_metabolism_nodes, heldout_pre_metabolism_rings) =
+        pre_metabolism_metrics.map_or((None, None), |(nodes, rings)| (Some(nodes), Some(rings)));
 
     let rep = report::EvalReport {
         scorer: scorer_name,
         dataset: gen_cfg,
         engine: engine_cfg,
+        tuning_engine: tuning_engine_cfg,
+        metabolism_stress: args.metabolism_stress,
+        heldout_pre_metabolism_nodes,
+        heldout_pre_metabolism_rings,
         tuning_shape: metrics::split_shape(tuning.cohorts()),
         heldout_shape: metrics::split_shape(heldout.cohorts()),
         threshold: choice,
@@ -249,23 +275,35 @@ async fn main() -> anyhow::Result<()> {
              above is not valid"
         );
     }
+    if args.metabolism_stress
+        && rep
+            .heldout_run
+            .metabolism
+            .as_ref()
+            .is_none_or(|m| m.decayed_nodes == 0)
+    {
+        anyhow::bail!(
+            "--metabolism-stress completed without measurable confidence decay on held-out nodes"
+        );
+    }
     Ok(())
 }
 
-fn build_engine_config(args: &Args) -> EngineConfig {
+fn build_engine_config(args: &Args, metabolism_stress: bool) -> EngineConfig {
     let mut cfg = EngineConfig::for_eval();
     if let Some(n) = args.max_diagnoses {
         cfg.max_diagnoses_per_node = n;
     }
     cfg.epistemic.enabled = !args.no_epistemic;
-    if args.metabolism_stress {
+    if metabolism_stress {
         // Fast enough to fire several times inside a run, so the recall cost of
         // forgetting is actually exercised rather than asserted. Everything else
         // about metabolism is left alone — the point is to measure the real
         // mechanism at a compressed timescale, not a different mechanism.
-        cfg.metabolism.tick = Duration::from_millis(200);
-        cfg.metabolism.half_life = Duration::from_millis(800);
-        cfg.metabolism.grace = Duration::from_millis(200);
+        cfg.metabolism.tick = Duration::from_millis(250);
+        cfg.metabolism.half_life = Duration::from_millis(300);
+        cfg.metabolism.grace = Duration::from_millis(50);
+        cfg.metabolism.prune_idle = Duration::from_millis(1_000);
     }
     cfg
 }

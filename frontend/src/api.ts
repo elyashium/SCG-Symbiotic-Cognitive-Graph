@@ -8,6 +8,12 @@
 
 import type {
   GraphView,
+  AgentAskResponse,
+  ExtractKnowledgeActionsResponse,
+  KnowledgeActionResponse,
+  KnowledgeFactResponse,
+  KnowledgeResponse,
+  MemoryIngestResponse,
   Health,
   IngestResponse,
   Metrics,
@@ -16,13 +22,14 @@ import type {
   ScenarioId,
   ScenarioInfo,
   ScenarioOutcome,
+  SolveKnowledgeResponse,
 } from "./types";
 
 /**
  * A 4xx from the server, carrying the hint it attached.
  *
  * The server goes to some trouble to distinguish a bad scorer spec from an unknown
- * scenario from an `Implicit` edge in an ingest body, each with a different fix.
+ * scenario from a generated similarity edge in an ingest body, each with a different fix.
  * Collapsing those back into "request failed" on the client would throw that away.
  */
 export class ApiError extends Error {
@@ -103,9 +110,60 @@ export const reset = (scorer?: string) => {
 /**
  * Raw pass-through of an `IngestRequest` body.
  *
- * Not validated here. The server rejects an `Implicit` edge with a 400 and an
+ * Not validated here. The server rejects generated `Implicit` and `Related` edges with a 400 and an
  * explanation, and duplicating that check in the client would mean the demo of the
  * integrity check never actually reaches the code that enforces it.
  */
 export const ingest = (body: unknown) =>
   request<IngestResponse>("/api/ingest", { ...POST_JSON, body: JSON.stringify(body) });
+
+export const ingestMemory = (doc: string, text: string) =>
+  request<MemoryIngestResponse>("/api/memory", {
+    ...POST_JSON,
+    body: JSON.stringify({ doc, text }),
+  });
+
+export const askAgent = (goal: string, focus: string[] = []) =>
+  request<AgentAskResponse>("/api/agent", {
+    ...POST_JSON,
+    body: JSON.stringify({ goal, focus }),
+  });
+
+export const getKnowledge = () => request<KnowledgeResponse>("/api/knowledge");
+
+export const extractKnowledgeActions = (memory_node: string, chunk_id: string) =>
+  request<ExtractKnowledgeActionsResponse>("/api/knowledge/extract", {
+    ...POST_JSON,
+    body: JSON.stringify({ memory_node, chunk_id }),
+  });
+
+export const addKnowledgeFact = (body: {
+  memory_node: string;
+  chunk_id: string;
+  subject: string;
+  predicate: string;
+  object: string;
+  quote: string;
+}) =>
+  request<KnowledgeFactResponse>("/api/knowledge/facts", {
+    ...POST_JSON,
+    body: JSON.stringify(body),
+  });
+
+export const solveKnowledge = () =>
+  request<SolveKnowledgeResponse>("/api/knowledge/solve", {
+    ...POST_JSON,
+    body: "{}",
+  });
+
+export const approveKnowledgeAction = (id: string) =>
+  request<KnowledgeActionResponse>(
+    `/api/knowledge/actions/${encodeURIComponent(id)}/approve`,
+    { ...POST_JSON, body: "{}" },
+  );
+
+export const simulateKnowledgeAction = (id: string) =>
+  request<KnowledgeActionResponse>(
+    `/api/knowledge/actions/${encodeURIComponent(id)}/simulate`,
+    { ...POST_JSON, body: "{}" },
+  );

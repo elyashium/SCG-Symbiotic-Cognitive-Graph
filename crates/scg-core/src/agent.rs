@@ -337,7 +337,7 @@ impl AgentRegistry {
 
     /// Claim one of the `max_total` slots, or refuse.
     ///
-    /// `fetch_update` rather than `fetch_add` then compare: with `fetch_add`, two
+    /// `try_update` rather than `fetch_add` then compare: with `fetch_add`, two
     /// concurrent callers at the limit both increment and both see a number over it,
     /// and whichever of them "gives back" its increment has already let the other
     /// through. A compare-exchange loop makes the limit a limit.
@@ -346,7 +346,7 @@ impl AgentRegistry {
             return None;
         }
         self.started
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 if (n as usize) < self.max_total {
                     Some(n + 1)
                 } else {
@@ -475,7 +475,7 @@ impl Scratch {
     /// compare-exchange reasoning as [`AgentRegistry::reserve`].
     fn claim_inference(&self, max: u32) -> bool {
         self.inference_calls
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 if n < max {
                     Some(n + 1)
                 } else {
@@ -658,7 +658,9 @@ fn start(
         scratch.note(format!(
             "admitted as {id} at depth {} with {}ms of budget",
             req.depth,
-            deadline.saturating_duration_since(Instant::now()).as_millis()
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
         ));
 
         // The body runs in its own task so `AgentRegistry::shutdown` has something to
@@ -790,13 +792,18 @@ async fn run(
     // is what stops an agent from planning itself out of the ability to reply.
     let can_recurse = depth < ctx.cfg.agents.max_depth;
     let budget_for_planning = scratch.remaining_inference(max_calls) >= 2;
-    let subquestions = if can_recurse && budget_for_planning {
+    let subquestions = if can_recurse && budget_for_planning && ctx.reasoner.supports_planning() {
         plan(&ctx, &goal, &fragments, &scratch, max_calls).await
     } else {
         scratch.note(format!(
-            "no decomposition: depth {depth}/{} and {} model calls left",
+            "no decomposition: depth {depth}/{}, {} model calls left{}",
             ctx.cfg.agents.max_depth,
-            scratch.remaining_inference(max_calls)
+            scratch.remaining_inference(max_calls),
+            if ctx.reasoner.supports_planning() {
+                ""
+            } else {
+                ", extractive reasoner does not plan"
+            }
         ));
         Vec::new()
     };
@@ -828,11 +835,7 @@ async fn run(
             // strictly one after another — a fan-out in shape only, with
             // `max_concurrent` never reached and every child's retrieval serialised
             // behind the previous child's model call.
-            handles.push(tokio::spawn(start(
-                ctx.clone(),
-                child,
-                Some(deadline),
-            )));
+            handles.push(tokio::spawn(start(ctx.clone(), child, Some(deadline))));
         }
 
         // The permit is *not* held here. A parent parked on its children while
@@ -923,9 +926,7 @@ async fn run(
             if text.trim().is_empty() {
                 // An empty string would render as a confident blank answer. This is
                 // the shape of malformed model output that is easiest to miss.
-                return AgentOutcome::review(
-                    "the reasoner returned an empty answer".to_string(),
-                );
+                return AgentOutcome::review("the reasoner returned an empty answer".to_string());
             }
             if sources.is_empty() {
                 // Backfill from what was actually shown, rather than presenting an
@@ -987,29 +988,27 @@ async fn retrieve(
 
     let mut ids: Vec<NodeId> = hits.iter().map(|(id, _)| id.clone()).collect();
 
-    // One hop along content-similarity edges, but only when the index alone came back
-    // thin. This is the part of storing documents in a graph that a flat vector store
-    // cannot do; running it unconditionally would just dilute a good top-k with its
-    // neighbours' neighbours.
-    if ids.len() < want {
-        if let Some((best, _)) = hits.first() {
-            if let Some(snap) = ctx.registry.inspect(best, false).await {
-                scratch.inspected.fetch_add(1, Ordering::Relaxed);
-                let mut added = 0usize;
-                for e in snap.edges.iter().filter(|e| e.is_related()) {
-                    if ids.len() >= want {
-                        break;
-                    }
-                    if !ids.iter().any(|existing| existing == &e.target) {
-                        ids.push(e.target.clone());
-                        added += 1;
-                    }
+    // Expand one hop along content-similarity (`Related`) edges from the top hit
+    // (capped at +2 extra nodes) so memory graph structure contributes to retrieval
+    // even once the corpus has grown beyond `retrieve_nodes`.
+    if let Some((best, _)) = hits.first() {
+        if let Some(snap) = ctx.registry.inspect(best, false).await {
+            scratch.inspected.fetch_add(1, Ordering::Relaxed);
+            let mut added = 0usize;
+            let cap = want + 2;
+            for e in snap.edges.iter().filter(|e| e.is_related()) {
+                if ids.len() >= cap {
+                    break;
                 }
-                if added > 0 {
-                    scratch.note(format!(
-                        "expanded one hop from {best} along {added} related edge(s)"
-                    ));
+                if !ids.iter().any(|existing| existing == &e.target) {
+                    ids.push(e.target.clone());
+                    added += 1;
                 }
+            }
+            if added > 0 {
+                scratch.note(format!(
+                    "expanded one hop from {best} along {added} related edge(s)"
+                ));
             }
         }
     }
@@ -1039,13 +1038,7 @@ async fn retrieve(
 
     chunks
         .into_iter()
-        .map(|c| {
-            ContextFragment::new(
-                format!("{}#{}", c.doc, c.ordinal),
-                c.text,
-                c.similarity,
-            )
-        })
+        .map(|c| ContextFragment::new(format!("{}#{}", c.doc, c.ordinal), c.text, c.similarity))
         .collect()
 }
 
@@ -1103,13 +1096,44 @@ async fn entity_context(
     }
 
     let mut out = Vec::new();
+    let mut visited: Vec<NodeId> = Vec::new();
+    let mut first_snap: Option<NodeSnapshot> = None;
     for (id, relevance) in ordered {
         match ctx.registry.inspect(&id, true).await {
             Some(snap) => {
                 scratch.inspected.fetch_add(1, Ordering::Relaxed);
+                visited.push(id.clone());
                 out.push(ContextFragment::new(id, render_node(&snap), relevance));
+                if first_snap.is_none() {
+                    first_snap = Some(snap);
+                }
             }
             None => scratch.note(format!("{id} did not answer an inspect; skipped")),
+        }
+    }
+    // Pull in the highest-belief neighbour of the primary entity if there is still
+    // focus room, so asking about an actor naturally explains the shared hub/peer.
+    if out.len() < MAX_FOCUS {
+        if let Some(snap) = first_snap {
+            let mut peers: Vec<(&String, &f32)> = snap.neighbor_beliefs.iter().collect();
+            peers.sort_by(|a, b| b.1.total_cmp(a.1));
+            for (peer_id, belief) in peers {
+                if out.len() >= MAX_FOCUS || *belief <= 0.05 {
+                    break;
+                }
+                if visited.iter().any(|v| v == peer_id) {
+                    continue;
+                }
+                if let Some(peer_snap) = ctx.registry.inspect(peer_id, true).await {
+                    scratch.inspected.fetch_add(1, Ordering::Relaxed);
+                    visited.push(peer_id.clone());
+                    out.push(ContextFragment::new(
+                        peer_id.clone(),
+                        render_node(&peer_snap),
+                        0.80,
+                    ));
+                }
+            }
         }
     }
     if !out.is_empty() {
@@ -1140,7 +1164,9 @@ pub fn render_node(snap: &NodeSnapshot) -> String {
     if snap.needs_review {
         s.push_str(&format!(
             "Flagged for human review: {}\n",
-            snap.review_reason.as_deref().unwrap_or("no reason recorded")
+            snap.review_reason
+                .as_deref()
+                .unwrap_or("no reason recorded")
         ));
     }
     if snap.hard_signals.is_empty() {
@@ -1166,10 +1192,15 @@ pub fn render_node(snap: &NodeSnapshot) -> String {
             .take(4)
             .map(|(id, b)| format!("{id} at {b:.2}"))
             .collect();
-        s.push_str(&format!("Most suspicious neighbours: {}.\n", top.join(", ")));
+        s.push_str(&format!(
+            "Most suspicious neighbours: {}.\n",
+            top.join(", ")
+        ));
     }
     if snap.hit_diagnosis_cap {
-        s.push_str("Its per-node scoring budget was exhausted, so some triggers were not scored.\n");
+        s.push_str(
+            "Its per-node scoring budget was exhausted, so some triggers were not scored.\n",
+        );
     }
     if !snap.audit.is_empty() {
         s.push_str("Recent decisions, oldest first:\n");
@@ -1230,7 +1261,10 @@ async fn plan(
             if subs.is_empty() {
                 scratch.note("the planner proposed no sub-questions");
             } else {
-                scratch.note(format!("the planner proposed {} sub-question(s)", subs.len()));
+                scratch.note(format!(
+                    "the planner proposed {} sub-question(s)",
+                    subs.len()
+                ));
             }
             subs
         }
@@ -1288,8 +1322,8 @@ pub fn parse_subquestions(text: &str, parent_goal: &str, max: usize) -> Vec<Stri
 
 fn plan_prompt(goal: &str) -> String {
     format!(
-        "You are planning how to answer a question using the excerpts below, which come \
-         from a fraud-analysis system's stored documents and graph.\n\n\
+        "You are planning how to answer a question using the excerpts below from a \
+         knowledge graph's stored documents and entity relationships.\n\n\
          Question: {goal}\n\n\
          If answering it needs two or more separate lookups, write one line per lookup, \
          each line starting with exactly `{SUBQ_MARKER}` followed by a self-contained \
@@ -1301,8 +1335,8 @@ fn plan_prompt(goal: &str) -> String {
 
 fn answer_prompt(goal: &str) -> String {
     format!(
-        "Answer the question using only the excerpts below, which come from a \
-         fraud-analysis system's stored documents and graph state.\n\n\
+        "Answer the question using only the excerpts below from a knowledge graph's \
+         stored documents and entity relationships.\n\n\
          Question: {goal}\n\n\
          Cite the excerpt labels you used. If the excerpts do not contain the answer, \
          say exactly what is missing instead of inferring it — an answer that goes \
@@ -1326,10 +1360,13 @@ pub fn fmt_budget(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, MemoryConfig};
+    use crate::config::{AgentConfig, EpistemicConfig, MemoryConfig, MetabolismConfig};
     use crate::embed::HashingEmbedder;
     use crate::event::Message;
+    use crate::graph::Engine;
     use crate::reason::{AlwaysReviewReasoner, ExtractiveReasoner};
+    use crate::scorer::RuleScorer;
+    use crate::types::{EdgeType, HardSignalKind, MemoryChunk, StoreResult};
     use tokio::sync::{broadcast, mpsc};
 
     /// A reasoner that returns a fixed script, one entry per call, so a decomposition
@@ -1588,7 +1625,9 @@ mod tests {
         assert_eq!(r.inference_calls, 0);
         assert_eq!(r.nodes_inspected, 0);
         assert!(
-            r.trace.iter().any(|l| l.contains("did not answer an inspect")),
+            r.trace
+                .iter()
+                .any(|l| l.contains("did not answer an inspect")),
             "{:?}",
             r.trace
         );
@@ -1699,6 +1738,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coordinated_agents_read_cross_domain_graphs_and_memory_without_writing_belief() {
+        // These are explicit ontology mappings onto the current SCG vocabulary, not
+        // claims that the scorer has clinical, cyber, or supply-chain policy. This
+        // checks that retrieval, bounded delegation, and provenance work over each
+        // mapped graph.
+        let cases = [
+            (
+                "healthcare",
+                "patient-17",
+                EntityType::User,
+                "clinic-4",
+                EntityType::Device,
+                EdgeType::UsedDevice,
+                "patient-18",
+            ),
+            (
+                "cybersecurity",
+                "host-17",
+                EntityType::Device,
+                "jumpbox-4",
+                EntityType::Ip,
+                EdgeType::UsedIp,
+                "host-18",
+            ),
+            (
+                "supply-chain",
+                "distributor-17",
+                EntityType::User,
+                "warehouse-4",
+                EntityType::Device,
+                EdgeType::UsedDevice,
+                "distributor-18",
+            ),
+        ];
+
+        for (domain, actor, actor_type, resource, resource_type, edge, peer) in cases {
+            let query = format!("trace exposure and evidence for {actor} in {domain}");
+            let doc_text = format!(
+                "{domain} response record: {actor} and {peer} used shared resource {resource}. An external report is attached to {actor}. Query terms: {query}."
+            );
+            let plan = format!(
+                "SUBQ: what external evidence is recorded for {actor}?\nSUBQ: which shared resource connects {actor} and {peer}?"
+            );
+            let planner = Arc::new(ScriptedReasoner::new(vec![
+                ScriptedReasoner::answer(&plan),
+                ScriptedReasoner::answer("The record contains the external report."),
+                ScriptedReasoner::answer("Both entities connect through the named resource."),
+                ScriptedReasoner::answer("The evidence and shared-resource paths are recorded."),
+            ]));
+            let cfg = EngineConfig {
+                agents: AgentConfig {
+                    enabled: true,
+                    max_depth: 1,
+                    max_children: 2,
+                    max_total: 8,
+                    max_inference_calls: 8,
+                    ..AgentConfig::default()
+                },
+                metabolism: MetabolismConfig {
+                    enabled: false,
+                    ..MetabolismConfig::default()
+                },
+                epistemic: EpistemicConfig {
+                    enabled: false,
+                    ..EpistemicConfig::default()
+                },
+                ..EngineConfig::default()
+            };
+            let engine = Engine::start_with(
+                cfg,
+                Arc::new(RuleScorer::new()),
+                planner,
+                Arc::new(HashingEmbedder::new()),
+            );
+
+            assert!(engine
+                .graph
+                .link(actor, actor_type, resource, resource_type, edge));
+            assert!(engine
+                .graph
+                .link(peer, actor_type, resource, resource_type, edge));
+            assert!(engine
+                .graph
+                .hard_signal(actor, HardSignalKind::ManualReport));
+            let settle = engine
+                .registry
+                .quiesce(Duration::from_millis(5), 6, Duration::from_secs(3))
+                .await;
+            assert!(settle.settled, "{domain} graph did not settle: {settle:?}");
+
+            let vector = engine
+                .embedder()
+                .embed(&doc_text)
+                .await
+                .into_vector()
+                .expect("the local test embedder is available");
+            let stored = engine
+                .graph
+                .store_chunk(MemoryChunk::new(
+                    format!("{domain}-response-record"),
+                    0,
+                    doc_text,
+                    vector,
+                ))
+                .await;
+            assert!(
+                matches!(stored, StoreResult::Stored { .. }),
+                "{domain}: {stored:?}"
+            );
+
+            let before = engine
+                .registry
+                .inspect(actor, false)
+                .await
+                .expect("the mapped actor exists");
+            let report = engine
+                .agents()
+                .ask(AgentRequest::new(query).about([actor.to_string()]))
+                .await;
+            assert!(report.outcome.is_answer(), "{domain}: {:?}", report.outcome);
+            assert_eq!(report.children.len(), 2, "{domain}: {:?}", report.trace);
+            assert_eq!(report.inference_calls, 4, "{domain}: {:?}", report.trace);
+            assert!(report.chunks_retrieved > 0, "{domain}: {:?}", report.trace);
+            assert!(report.nodes_inspected > 0, "{domain}: {:?}", report.trace);
+            let stats = engine.agents().stats();
+            assert_eq!(stats.started, 3, "{domain}");
+            assert_eq!(stats.answered, 3, "{domain}");
+            assert_eq!(stats.running, 0, "{domain}");
+            let after = engine
+                .registry
+                .inspect(actor, false)
+                .await
+                .expect("the mapped actor remains addressable");
+            assert_eq!(
+                after.confidence, before.confidence,
+                "agents changed {domain} belief"
+            );
+            engine.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_child_cannot_recurse_past_max_depth() {
         let registry = registry();
         let _node = stub_node(&registry, "user-17", 0.5);
@@ -1757,6 +1938,16 @@ mod tests {
     fn a_plan_of_none_is_a_valid_plan() {
         assert!(parse_subquestions("NONE", "goal", 8).is_empty());
         assert!(parse_subquestions("SUBQ: NONE", "goal", 8).is_empty());
+    }
+
+    #[test]
+    fn agent_prompts_are_not_tied_to_fraud_analysis() {
+        let plan = plan_prompt("trace a hospital exposure cluster");
+        let answer = answer_prompt("trace a hospital exposure cluster");
+        assert!(plan.contains("knowledge graph"));
+        assert!(answer.contains("knowledge graph"));
+        assert!(!plan.to_ascii_lowercase().contains("fraud"));
+        assert!(!answer.to_ascii_lowercase().contains("fraud"));
     }
 
     #[test]

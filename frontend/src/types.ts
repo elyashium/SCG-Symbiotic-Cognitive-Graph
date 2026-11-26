@@ -1,13 +1,13 @@
 // Mirrors of the server's response types.
 //
 // Hand-written rather than generated. A codegen step would be the right call for a
-// long-lived API; for eight endpoints it would add a build stage whose failure mode is
+// long-lived API; for fourteen endpoints it would add a build stage whose failure mode is
 // "the types are stale and nobody noticed", which is the same failure mode as writing
 // them by hand except harder to see. The Rust definitions are in
 // `crates/scg-server/src/api.rs` and are the authority — if these two disagree, this
 // file is wrong.
 
-export type EntityType = "User" | "Device" | "Ip" | "Card" | "Transaction";
+export type EntityType = "User" | "Device" | "Ip" | "Card" | "Transaction" | "Memory";
 
 export type EdgeType =
   | "UsedDevice"
@@ -15,7 +15,8 @@ export type EdgeType =
   | "UsedCard"
   | "Initiated"
   | "Involved"
-  | "Implicit";
+  | "Implicit"
+  | "Related";
 
 export type HardSignalKind = "Chargeback" | "ManualReport";
 
@@ -148,7 +149,7 @@ export interface Edge {
   target_type: EntityType;
   kind: EdgeType;
   weight: number;
-  /** Present only on `Implicit` edges. */
+  /** Present when the relation was created from content or structural similarity. */
   similarity: number | null;
 }
 
@@ -244,6 +245,15 @@ export interface NodeSnapshot {
   /** Populated only by `/api/node/{id}`; `/api/graph` asks for snapshots without it. */
   audit: AuditEntry[];
   audit_dropped: number;
+  chunks: StoredChunk[];
+}
+
+export interface StoredChunk {
+  id: string;
+  doc: string;
+  ordinal: number;
+  chars: number;
+  text: string;
 }
 
 export interface NodeDetail {
@@ -291,6 +301,137 @@ export interface IngestResponse {
   stats: RegistryStats;
 }
 
+export interface MemoryIngestReport {
+  doc: string;
+  chars: number;
+  chunks: number;
+  placements: Array<{
+    chunk_id: string;
+    node_id: string;
+    ordinal: number;
+    chars: number;
+    boundary: string;
+    chunks_in_node: number;
+  }>;
+  skipped: Array<{ chunk_id: string; ordinal: number; chars: number; boundary: string; reason: string }>;
+  boundaries: { paragraph: number; sentence: number; word: number; hard: number };
+  embedder: string;
+  dim: number;
+  elapsed_ms: number;
+}
+
+export interface MemoryIngestResponse {
+  generation: number;
+  report: MemoryIngestReport;
+}
+
+export interface FactEvidence {
+  doc: string;
+  chunk_id: string;
+  quote: string;
+}
+
+export interface KnowledgeFact {
+  id: string;
+  subject: string;
+  predicate: string;
+  object: string;
+  evidence: FactEvidence[];
+}
+
+export type ActionStatus = "proposed" | "approved" | "simulated";
+
+export interface ActionReceipt {
+  adapter: string;
+  reference: string;
+  result: string;
+}
+
+export interface ActionProposal {
+  id: string;
+  rule_id: string;
+  action: string;
+  target: string;
+  evidence: FactEvidence[];
+  rationale: string;
+  status: ActionStatus;
+  approval_required: boolean;
+  execution: ActionReceipt | null;
+}
+
+export interface KnowledgeResponse {
+  generation: number;
+  facts: KnowledgeFact[];
+  proposals: ActionProposal[];
+}
+
+export interface KnowledgeFactResponse {
+  generation: number;
+  fact: KnowledgeFact;
+}
+
+export interface ActionCandidate {
+  action: string;
+  quote: string;
+}
+
+export interface KnowledgeFactCandidate {
+  subject: string;
+  predicate: string;
+  object: string;
+  quote: string;
+}
+
+export interface ExtractKnowledgeActionsResponse {
+  generation: number;
+  memory_node: string;
+  doc: string;
+  chunk_id: string;
+  candidates: ActionCandidate[];
+  fact_candidates: KnowledgeFactCandidate[];
+  rejected_fact_candidates: number;
+  reasoner: string;
+  fact_extraction_note: string;
+  note: string;
+}
+
+export interface SolveKnowledgeResponse {
+  generation: number;
+  proposals: ActionProposal[];
+  note: string;
+}
+
+export interface KnowledgeActionResponse {
+  generation: number;
+  proposal: ActionProposal;
+  note: string;
+}
+
+export type AgentOutcome =
+  | { outcome: "Answered"; text: string; sources: string[] }
+  | { outcome: "NeedsHumanReview"; reason: string }
+  | { outcome: "Declined"; bound: string; detail: string };
+
+export interface AgentReport {
+  id: string;
+  goal: string;
+  depth: number;
+  parent: string | null;
+  outcome: AgentOutcome;
+  elapsed_ms: number;
+  inference_calls: number;
+  children: string[];
+  chunks_retrieved: number;
+  nodes_inspected: number;
+  trace: string[];
+  reasoner: string;
+}
+
+export interface AgentAskResponse {
+  generation: number;
+  report: AgentReport;
+}
+
 export interface ResetResponse {
   generation: number;
   scorer: string;
@@ -326,6 +467,10 @@ export type EngineEvent =
   | { type: "NeedsHumanReview"; id: string; reason: string }
   | { type: "NodePruned"; id: string; reason: string }
   | { type: "AuditAppended"; node: string; entry: AuditEntry }
+  | { type: "ChunkStored"; node: string; chunk_id: string; doc: string; similarity: number | null; spawned: boolean }
+  | { type: "PlacementRedone"; chunk_id: string; elected: string; reason: string }
+  | { type: "AgentSpawned"; id: string; parent: string | null; depth: number; goal: string }
+  | { type: "AgentFinished"; id: string; outcome: string; elapsed_ms: number; inference_calls: number }
   | { type: "Notice"; message: string };
 
 /**

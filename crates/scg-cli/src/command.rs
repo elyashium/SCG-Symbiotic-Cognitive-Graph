@@ -21,11 +21,18 @@ use scg_core::{EdgeType, EntityType, HardSignalKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Read a file or directory, chunk it, and file the chunks.
-    Ingest { path: String, name: Option<String> },
+    Ingest {
+        path: String,
+        name: Option<String>,
+    },
     /// Ask the agent supervisor. Retrieval, inspection, reasoning, bounded children.
-    Ask { question: String },
+    Ask {
+        question: String,
+    },
     /// Similarity search only — no model, no reasoning. The retrieval layer on its own.
-    Search { question: String },
+    Search {
+        question: String,
+    },
     /// The full trace of the last `ask`.
     Trace,
     /// Documents this session has ingested.
@@ -33,15 +40,23 @@ pub enum Command {
     /// Memory nodes, with their chunk counts.
     Memories,
     /// Nodes, optionally filtered by entity type.
-    Nodes { entity_type: Option<EntityType> },
+    Nodes {
+        entity_type: Option<EntityType>,
+    },
     /// One node's snapshot.
-    Node { id: String, audit: bool },
+    Node {
+        id: String,
+        audit: bool,
+    },
     /// Running agents and the supervisor's counters.
     Agents,
     /// Registry, memory, and agent counters together.
     Stats,
     /// Deliver a hard signal — the topology change the fraud half reacts to.
-    Signal { id: String, kind: HardSignalKind },
+    Signal {
+        id: String,
+        kind: HardSignalKind,
+    },
     /// Create two nodes and the edge between them.
     Link {
         a: String,
@@ -51,10 +66,14 @@ pub enum Command {
         kind: EdgeType,
     },
     /// Print observability events as they happen, for a bounded number of seconds.
-    Watch { secs: u64 },
+    Watch {
+        secs: u64,
+    },
     /// Wait for the graph to stop reacting.
     Settle,
-    Help { topic: Option<String> },
+    Help {
+        topic: Option<String>,
+    },
     Quit,
 }
 
@@ -113,9 +132,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, ParseError> {
 
     match verb.to_lowercase().as_str() {
         "ingest" | "load" | "add" => parse_ingest(rest),
-        "ask" | "?" => {
-            require_prose(rest, U_ASK).map(|question| Some(Command::Ask { question }))
-        }
+        "ask" | "?" => require_prose(rest, U_ASK).map(|question| Some(Command::Ask { question })),
         "search" | "find" | "s" => {
             require_prose(rest, U_SEARCH).map(|question| Some(Command::Search { question }))
         }
@@ -237,10 +254,7 @@ fn parse_signal(rest: &str) -> Result<Option<Command>, ParseError> {
 fn parse_link(rest: &str) -> Result<Option<Command>, ParseError> {
     let words: Vec<&str> = rest.split_whitespace().collect();
     if words.len() < 2 {
-        return Err(ParseError::new(
-            "link needs two endpoints",
-            Some(U_LINK),
-        ));
+        return Err(ParseError::new("link needs two endpoints", Some(U_LINK)));
     }
     if words.len() > 3 {
         return Err(ParseError::new(
@@ -272,9 +286,7 @@ fn parse_link(rest: &str) -> Result<Option<Command>, ParseError> {
             (EntityType::Transaction, _) | (_, EntityType::Transaction) => EdgeType::Involved,
             _ => {
                 return Err(ParseError::new(
-                    format!(
-                        "no edge kind is implied between {a_type} and {b_type}; name one",
-                    ),
+                    format!("no edge kind is implied between {a_type} and {b_type}; name one",),
                     Some(U_LINK),
                 ))
             }
@@ -493,9 +505,14 @@ mod tests {
                 audit: true
             }
         );
-        assert!(!matches!(ok("node user-17"), Command::Node { audit: true, .. }));
+        assert!(!matches!(
+            ok("node user-17"),
+            Command::Node { audit: true, .. }
+        ));
         assert!(err("node").message.contains("no node id"));
-        assert!(err("node user-17 everything").message.contains("not an option"));
+        assert!(err("node user-17 everything")
+            .message
+            .contains("not an option"));
     }
 
     #[test]
@@ -516,7 +533,9 @@ mod tests {
                 kind: HardSignalKind::ManualReport
             }
         );
-        assert!(err("signal user-17 maybe").message.contains("not a signal kind"));
+        assert!(err("signal user-17 maybe")
+            .message
+            .contains("not a signal kind"));
     }
 
     #[test]
@@ -548,7 +567,11 @@ mod tests {
         // Defaulting to `User` would create a node of the wrong type, and fan-in — the
         // whole collusion signal — is read off the type.
         let e = err("link alice device-3");
-        assert!(e.message.contains("does not say what it is"), "{}", e.message);
+        assert!(
+            e.message.contains("does not say what it is"),
+            "{}",
+            e.message
+        );
         assert_eq!(e.usage, Some(U_LINK));
     }
 

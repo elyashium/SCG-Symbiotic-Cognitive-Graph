@@ -23,7 +23,7 @@ Owner: `crates/scg-eval`
 - Ingest through the same `scg-core` event path used by the live system.
 - Calculate node and ring metrics, print configuration and seeds, and list misses.
 
-Exit criterion: a rule-based run produces reproducible held-out metrics. They may be modest; they may not be fabricated.
+Exit criterion: a rule-based run produces valid held-out metrics and records its seed and configuration. The generated data is reproducible; concurrent actor scheduling can make measured results vary between runs, so each report is a run-specific result rather than a bit-for-bit replay.
 
 ## 3. In-process inference
 

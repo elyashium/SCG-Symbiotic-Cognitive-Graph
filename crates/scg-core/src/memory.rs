@@ -328,25 +328,27 @@ fn decide(
         };
     }
 
-    // One more than the related budget, so a chunk that lands in an existing node
-    // still had a full set of candidates considered.
-    let k = (cfg.max_related_per_node + 1).clamp(1, 32);
+    // Search every indexed node. A full high-scoring node must not force a new
+    // topic node when a slightly less similar node is still above the placement
+    // threshold and has capacity.
+    let k = meta.len().max(1);
     let hits = index.search("", EntityType::Memory, vector, k, false);
 
-    if let Some((node_id, sim)) = hits.first() {
-        if *sim >= cfg.placement_threshold {
-            let chunks = meta.get(node_id).map(|m| m.chunks).unwrap_or(0);
-            // Full nodes are passed over rather than overflowed. A node's centroid is
-            // the mean of its chunks; letting it grow without limit drifts that mean
-            // toward the average of everything it swallowed, which matches every
-            // query weakly and none of them well.
-            if chunks < cfg.max_chunks_per_node.max(1) {
-                return Placement::Existing {
-                    node_id: node_id.clone(),
-                    similarity: *sim,
-                    chunks,
-                };
-            }
+    for (node_id, sim) in &hits {
+        if *sim < cfg.placement_threshold {
+            // Search results are best-first, so later candidates cannot qualify.
+            break;
+        }
+        let chunks = meta.get(node_id).map(|m| m.chunks).unwrap_or(0);
+        // Pass over full nodes rather than overflowing them. A node's centroid is
+        // the mean of its chunks; letting it grow without limit drifts that mean
+        // toward the average of everything it swallowed.
+        if chunks < cfg.max_chunks_per_node.max(1) {
+            return Placement::Existing {
+                node_id: node_id.clone(),
+                similarity: *sim,
+                chunks,
+            };
         }
     }
 
@@ -410,7 +412,12 @@ mod tests {
         v
     }
 
-    async fn disclose(tx: &mpsc::UnboundedSender<MemoryDisclosure>, id: &str, v: Vec<f32>, n: usize) {
+    async fn disclose(
+        tx: &mpsc::UnboundedSender<MemoryDisclosure>,
+        id: &str,
+        v: Vec<f32>,
+        n: usize,
+    ) {
         let _ = tx.send(MemoryDisclosure {
             node_id: id.to_string(),
             centroid: v,
@@ -500,6 +507,28 @@ mod tests {
                 assert_eq!(related[0].0, "mem-1");
             }
             other => panic!("expected a new node: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn placement_skips_a_full_best_match_for_the_next_eligible_node() {
+        let cfg = MemoryConfig {
+            max_chunks_per_node: 2,
+            ..MemoryConfig::default()
+        };
+        let (idx, disc, _t) = spawn_memory_index(Arc::new(cfg));
+        let mut second = vec![0.0; 8];
+        second[0] = 0.9;
+        second[1] = 0.435_89;
+        l2_normalize(&mut second);
+        disclose(&disc, "full-best", unit(8, 0), 2).await;
+        disclose(&disc, "available-second", second, 1).await;
+
+        match idx.place(unit(8, 0)).await {
+            Some(Placement::Existing { node_id, .. }) => {
+                assert_eq!(node_id, "available-second");
+            }
+            other => panic!("expected the available second-best node: {other:?}"),
         }
     }
 

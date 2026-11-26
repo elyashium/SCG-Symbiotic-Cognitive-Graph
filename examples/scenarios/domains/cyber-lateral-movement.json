@@ -1,0 +1,22 @@
+{
+  "domain": "cybersecurity lateral movement",
+  "purpose": "Trace an externally reported host through shared jump infrastructure and session records.",
+  "mapping": {
+    "host": "Device",
+    "jump infrastructure": "Ip",
+    "authentication session": "Transaction",
+    "external alert": "ManualReport"
+  },
+  "ingest": {
+    "links": [
+      { "from": "host-17", "from_type": "Device", "to": "jumpbox-4", "to_type": "Ip", "kind": "UsedIp" },
+      { "from": "host-18", "from_type": "Device", "to": "jumpbox-4", "to_type": "Ip", "kind": "UsedIp" },
+      { "from": "host-17", "from_type": "Device", "to": "session-17", "to_type": "Transaction", "kind": "Involved" },
+      { "from": "host-18", "from_type": "Device", "to": "session-18", "to_type": "Transaction", "kind": "Involved" }
+    ],
+    "signals": [
+      { "node": "host-17", "kind": "ManualReport" }
+    ],
+    "settle": true
+  }
+}

@@ -58,6 +58,11 @@ struct Args {
     #[arg(long, default_value = "rules")]
     scorer: String,
 
+    /// Reasoner behind POST /api/agent. `extractive` quotes retrieved text without a
+    /// model; a model backend enables planning and bounded child agents.
+    #[arg(long, default_value = "extractive")]
+    agent_reasoner: String,
+
     /// Inference worker threads. Ignored by `rules` and `always-review`.
     ///
     /// Bounded by memory rather than cores: each worker holds its own model context.
@@ -131,10 +136,19 @@ async fn main() -> anyhow::Result<()> {
     let cfg = build_engine_config(&args);
     let spec = args.scorer.clone();
     let build = scorer_builder(args.workers);
+    let agent_reasoner = scg_inference::reasoner_from_spec(&args.agent_reasoner, args.workers)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "could not build agent reasoner {:?}: {e}",
+                args.agent_reasoner
+            )
+        })?;
+    let agent_reasoner_name = agent_reasoner.name();
 
-    // A bad `--scorer` fails here, before the socket is bound, so the process either
-    // starts serving a working graph or exits with the reason.
-    let st = AppState::new(cfg.clone(), spec.clone(), build)?;
+    // A bad scorer or agent reasoner fails here, before the socket is bound, so the
+    // process either starts serving a working graph or exits with the reason.
+    let st = AppState::new(cfg.clone(), spec.clone(), build, agent_reasoner)?;
+    tracing::info!("agent reasoner: {agent_reasoner_name}");
 
     {
         let sess = st.session().await;
@@ -281,6 +295,15 @@ mod tests {
         Args::try_parse_from(full).expect("valid argv")
     }
 
+    #[test]
+    fn the_agent_reasoner_defaults_to_no_model_and_accepts_a_backend_spec() {
+        assert_eq!(args_from(&[]).agent_reasoner, "extractive");
+        assert_eq!(
+            args_from(&["--agent-reasoner", "ollama:qwen2.5:3b"]).agent_reasoner,
+            "ollama:qwen2.5:3b"
+        );
+    }
+
     /// `--fast-decay` compresses the timescale so decay is visible in a demo. It must
     /// not touch `prune_requires_peak`, which is the condition that stops metabolism
     /// from garbage-collecting the entire graph: a node is only prunable if it was once
@@ -308,7 +331,10 @@ mod tests {
             base.diagnose_pressure_threshold
         );
         assert_eq!(fast.hard_signal_floor, base.hard_signal_floor);
-        assert_eq!(fast.epistemic.similarity_threshold, base.epistemic.similarity_threshold);
+        assert_eq!(
+            fast.epistemic.similarity_threshold,
+            base.epistemic.similarity_threshold
+        );
     }
 
     /// A zero interval would make `tokio::time::interval` panic on construction, taking
@@ -357,7 +383,14 @@ mod tests {
             Err(e) => e,
         };
         let msg = format!("{err:#}");
-        for expected in ["rules", "always-review", "stub", "malformed", "llama:", "api:"] {
+        for expected in [
+            "rules",
+            "always-review",
+            "stub",
+            "malformed",
+            "llama:",
+            "api:",
+        ] {
             assert!(msg.contains(expected), "error omits {expected}: {msg}");
         }
     }

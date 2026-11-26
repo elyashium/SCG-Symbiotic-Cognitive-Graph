@@ -261,7 +261,10 @@ impl PooledEmbedder {
     }
 
     /// Enqueue or shed. Synchronous, so nothing blocks a runtime thread.
-    fn submit(&self, text: &str) -> Result<oneshot::Receiver<Result<Vec<f32>, RuntimeError>>, String> {
+    fn submit(
+        &self,
+        text: &str,
+    ) -> Result<oneshot::Receiver<Result<Vec<f32>, RuntimeError>>, String> {
         let (reply, rx) = oneshot::channel();
         let job = Job {
             text: text.to_string(),
@@ -536,12 +539,16 @@ mod tests {
         // One error naming the fix, rather than a document that appears ingested and is
         // forty `Unavailable`s.
         let err = PooledEmbedder::start(
-            Fake::scripted(vec![Err(RuntimeError::Backend("connection refused".into()))]),
+            Fake::scripted(vec![Err(RuntimeError::Backend(
+                "connection refused".into(),
+            ))]),
             2,
         )
         .err();
         match err {
-            Some(RuntimeError::Backend(why)) => assert!(why.contains("connection refused"), "{why}"),
+            Some(RuntimeError::Backend(why)) => {
+                assert!(why.contains("connection refused"), "{why}")
+            }
             other => panic!("expected a Backend error: {other:?}"),
         }
     }
@@ -596,9 +603,8 @@ mod tests {
         if let Some(slot) = poisoned.get_mut(7) {
             *slot = f32::NAN;
         }
-        let pool =
-            PooledEmbedder::start(Fake::scripted(vec![Ok(wide(32, 1.0)), Ok(poisoned)]), 1)
-                .expect("pool");
+        let pool = PooledEmbedder::start(Fake::scripted(vec![Ok(wide(32, 1.0)), Ok(poisoned)]), 1)
+            .expect("pool");
         let out = pool.embed("anything").await;
         assert!(
             out.reason().unwrap_or_default().contains("non-finite"),
@@ -628,8 +634,8 @@ mod tests {
     #[tokio::test]
     async fn empty_text_is_never_sent() {
         let fake = Fake::always(wide(32, 1.0));
-        let pool = PooledEmbedder::start(Arc::clone(&fake) as Arc<dyn BlockingEmbed>, 1)
-            .expect("pool");
+        let pool =
+            PooledEmbedder::start(Arc::clone(&fake) as Arc<dyn BlockingEmbed>, 1).expect("pool");
         let before = fake.calls.load(Ordering::SeqCst);
         assert!(pool.embed("   \n\t ").await.vector().is_none());
         assert_eq!(fake.calls.load(Ordering::SeqCst), before);
@@ -663,7 +669,11 @@ mod tests {
             .collect();
         let out = pool.embed_batch(&texts).await;
         assert_eq!(out.len(), texts.len());
-        assert!(out.iter().all(|e| e.vector().is_some()), "{:?}", pool.stats());
+        assert!(
+            out.iter().all(|e| e.vector().is_some()),
+            "{:?}",
+            pool.stats()
+        );
         assert_eq!(pool.stats().shed, 0, "{:?}", pool.stats());
     }
 

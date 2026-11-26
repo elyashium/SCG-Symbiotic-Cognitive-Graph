@@ -1,74 +1,75 @@
 # Implementation status
 
-Last updated 2026-09-04.
+Last updated 2026-11-26.
 
-## The one thing to read first
+## Verification status
 
-**No part of this repository has ever been compiled or run.** Not `cargo build`, not
-`cargo test`, not `npm install`. Every crate and every frontend module was written without
-a compiler available in the authoring environment.
+**The workspace builds, every test function has now been run, and the evaluation report
+exists.** Verified on Ubuntu 24.04 under WSL with Rust 1.100.0, because this Windows
+machine's Smart App Control rejects freshly linked unsigned executables (`os error 4551`).
+The source is unchanged by that workaround; only the build environment differs.
 
-That has a specific consequence: this repository currently makes **no** claim about
-precision, recall, latency, cost, or throughput, and it does not yet have the standing to
-make one. It also means the first build will almost certainly surface errors. The
-verification that *was* possible was done — every type mirrored across the Rust/TypeScript
-boundary was checked against its definition, borrows and drop-check were reasoned through
-by hand, and the axum 0.8 extractor and route-syntax changes were applied deliberately —
-but hand-checking is not a compiler and should not be reported as one.
+| command | result |
+| --- | --- |
+| `cargo check --workspace --all-targets` | pass |
+| `cargo test --workspace` | **321 passed, 0 failed** |
+| `cargo test -p scg-inference --features api` | 115 passed, 0 failed |
+| `cargo test -p scg-inference --features llama` | 115 passed, 0 failed |
+| `scripts/wsl-build.sh` | pass: release CLI, server, and eval binaries |
+| `cargo run --release -p scg-eval -- --out reports/heldout.txt --json reports/heldout.json` | exited 0; validity section clean |
+| `npm run typecheck` | pass |
+| `npm run build` | pass (one 808.22 kB chunk warning) |
+| `node scripts/ws-smoke.mjs` | pass: required frames, no lag, no residual in-flight |
+| `node scripts/dashboard-smoke.mjs` | pass: six scenarios, dashboard memory-to-action flow, no console/network errors |
+| `node scripts/domain-scenario-smoke.mjs` | pass: healthcare, cybersecurity, and supply-chain imports settle |
+| `node scripts/presentation-smoke.mjs` | pass: supply-chain graph, cited fact, deterministic proposal, approval, local simulation, cited agent answer |
 
-The first commands, in order:
+The report at [`reports/heldout.txt`](../reports/heldout.txt) is the current rules-baseline
+result. This run reports held-out node precision 0.709, recall 0.199, F1 0.311; ring recall
+60.0% over all planted rings (75.0% over structurally addressable rings); 0 undeliverable
+signals; and 17 of 2,921 nodes at the scoring cap (0.6%). The seeded data is reproducible,
+but concurrent actor message ordering changes the measured cascade. Treat each report as
+one run-specific result. It is synthetic data, not a real-world sample or a model-backed
+result.
 
-```bash
-cargo build --workspace
-cargo test -p scg-core
-cargo test -p scg-inference
-cargo test -p scg-ingest
-cargo test -p scg-eval
-cargo test -p scg-server
-cargo test -p scg-cli
-```
-
-Then the one that makes it an application:
-
-```bash
-cargo run -p scg-cli
-```
-
-Then the one that produces the deliverable:
+The commands above were run in this order:
 
 ```bash
-cargo run --release -p scg-eval
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo test -p scg-inference --features api
+cargo test -p scg-inference --features llama
+scripts/wsl-build.sh
+cargo run --release -p scg-eval -- --out reports/heldout.txt --json reports/heldout.json
+cd frontend && npm run typecheck && npm run build
+node scripts/ws-smoke.mjs
+node scripts/dashboard-smoke.mjs
+node scripts/domain-scenario-smoke.mjs
+node scripts/presentation-smoke.mjs
 ```
 
-And the frontend, which has its own never-installed caveat in
-[`frontend/README.md`](../frontend/README.md):
+Four limits remain, and they are limits on what was exercised rather than on what compiles:
 
-```bash
-cd frontend && npm install && npm run typecheck
-```
-
-Three known compile-time exposures, all stated rather than discovered later:
-
-- `crates/scg-inference/src/llama.rs` is behind `#[cfg(feature = "llama")]`, so
-  `cargo build --workspace` never typechecks it. It needs
-  `cargo build -p scg-inference --features llama`, plus CMake and a C++ toolchain. Same for
-  `src/api.rs` under `--features api`. See
+- **`llama` and `api` are still feature-gated.** Both typecheck and pass their tests on the
+  pinned `llama-cpp-2 0.1.156`. There are no `.gguf` weights in the checkout and no hosted
+  provider credential, so no real generation or hosted call has run. See
   [`crates/scg-inference/README.md`](../crates/scg-inference/README.md).
-- The workspace requires **Rust 1.82** (`rust-version` in the root `Cargo.toml`). axum 0.8
-  needs ≥1.78; 1.82 is the floor that was set. An older toolchain fails with a resolver
-  message rather than a useful one.
-- `llama-cpp-2` is pinned at `0.1`, which is a range, and that crate has made breaking API
-  changes inside `0.1.x`. Whichever patch version first resolves here is the one
-  `src/llama.rs` was actually written against, and the lockfile is what records it —
-  `Cargo.lock` is committed for that reason. Tightening the manifest to a patch version
-  guessed before the first build would look like provenance without being it.
+- **The workspace requires Rust 1.82** (`rust-version` in the root `Cargo.toml`). The
+  verification above used 1.100.0; an older toolchain fails with a resolver message rather
+  than a useful one.
+- **`Cargo.lock` is committed** and records the resolved patch versions. It currently pins
+  `llama-cpp-2 0.1.156`, whose `LlamaSampler` API replaced the older
+  `LlamaContext::sample_token_greedy`; `src/llama.rs` was updated to it and now compiles.
+- **Windows-native binaries are blocked on this machine**, not by the project. Use the WSL
+  runners in `scripts/` (`wsl-check.sh`, `wsl-test.sh`, `wsl-build.sh`, `wsl-server.sh`).
 
 `crates/scg-ingest` and `crates/scg-cli` add no gated code and no toolchain requirement:
-both are fully typechecked by `cargo build --workspace`, and `scg-cli`'s defaults
+both are fully typechecked by `cargo check --workspace`, and `scg-cli`'s defaults
 (`--scorer rules --reasoner extractive --embedder hash`) reach a working application with
 no model, no CMake, and no network. The plain-HTTP model backend that `--reasoner
 ollama:<model>` uses is also unconditional — it is `std::net`, so there is no dependency a
 feature flag could spare anyone. See [`BUILD.md`](../BUILD.md).
+
 
 ## Written, against the build order
 
@@ -85,10 +86,12 @@ The plan's build order was followed, and code exists for every step.
 | 7 | dual-path comparison (local vs. API), identical harness both sides | `crates/scg-eval`, `scg-inference` `api` feature |
 | 8 | dashboard | `frontend/` |
 
-Steps 2 and 3 are *written*, not *done*. A step whose deliverable is a measurement is not
-complete until the measurement exists: step 2 closes when `scg-eval` has run against a
-genuine held-out split, and step 3 closes when the identical harness has been re-run
-against `ModelScorer` and both columns come from the same code path.
+Step 2 has now produced a measurement: `scg-eval` ran against a seeded held-out split and
+wrote [`reports/heldout.txt`](../reports/heldout.txt), so the rules baseline is measured.
+Step 3's pool and backends exist and compile, but no model has been run, so the model-backed
+column of step 7 is still absent. Step 7 remains open until the identical harness is re-run
+against `ModelScorer` and both columns come from the same code path. Steps 1, 4, 5, 6, and 8
+are built and exercised by the tests and the dashboard smoke test.
 
 ## Written, beyond the build order
 
@@ -130,7 +133,10 @@ weaker thing than knowing the retrieval is any good.
 
 ## Test census
 
-308 test functions exist. **None has ever been run.** The count is reproducible:
+331 test functions exist. **All 331 have now been run and pass.** The default workspace suite
+runs 321 of them; the remaining 10 are feature-gated and are covered by the two
+`--features` runs, each of which reports 115 passed (110 default + 5 feature-only). The count
+is reproducible:
 
 ```bash
 grep -rE '^[[:space:]]*#\[(test|tokio::test)\]' crates/*/src | wc -l
@@ -138,16 +144,17 @@ grep -rE '^[[:space:]]*#\[(test|tokio::test)\]' crates/*/src | wc -l
 
 | crate | tests | where they are |
 | --- | --- | --- |
-| `scg-core` | 95 | `tests.rs` 42, `agent.rs` 24, `memory.rs` 12, `embed.rs` 11, `reason.rs` 6 |
-| `scg-inference` | 119 | 109 of them in the default build; `llama.rs` (5) and `api.rs` (5) need their features |
-| `scg-ingest` | 36 | `chunk.rs` 24, `lib.rs` 12 |
+| `scg-core` | 109 | `tests.rs` 46, `agent.rs` 26, `memory.rs` 13, `embed.rs` 11, `knowledge.rs` 7, `reason.rs` 6 |
+| `scg-inference` | 120 | 110 of them in the default build; `llama.rs` (5) and `api.rs` (5) need their features |
+| `scg-ingest` | 38 | `chunk.rs` 24, `lib.rs` 14 |
 | `scg-cli` | 25 | `command.rs` 15, `exec.rs` 5, `main.rs` 5 |
-| `scg-eval` | 11 | all in `metrics.rs` |
-| `scg-server` | 22 | `api.rs` 8, `state.rs` 5, `main.rs` 5, `scenarios.rs` 3, `ws.rs` 1 |
+| `scg-eval` | 12 | all in `metrics.rs` |
+| `scg-server` | 27 | `api.rs` 11, `state.rs` 6, `main.rs` 6, `scenarios.rs` 3, `ws.rs` 1 |
 
-A test count is not coverage and is certainly not a passing suite. It is here because the
-smallest number in the column is the honest part: `scg-eval` produces the judged deliverable
-and has tests in one file of four.
+A test count is not coverage. It is here because the smallest number in the column is still
+the honest part: `scg-eval` produces the judged deliverable and has tests in one file of four.
+The count is now a passing suite rather than an intention, which is a different fact — not a
+wider one.
 
 ## What hand-verification has found
 
@@ -158,7 +165,8 @@ tests. A later pass over the memory subsystem found one more defect, one dead me
 documentation described a mechanism it was not part of, and one planned test that could not
 reach the branch it was named after. Every code defect would have compiled and passed the
 existing tests, and none is observable in a **default** `scg-eval` run — the honest version
-of this section says so rather than implying the pass rescued numbers that do not yet exist.
+of this section says so rather than implying the pass rescued numbers that did not exist at
+the time.
 
 The modules written afterwards have had a narrower pass. `scg-core/src/{agent,embed,reason}.rs`,
 all of `scg-ingest`, all of `scg-cli`, and `scg-inference`'s `{http,openai,ollama,reasoner,
@@ -298,9 +306,10 @@ Two substantive findings:
   through the process environment is racy under a parallel runner and `unsafe` from Rust 2024
   on.
 
-Both of those files are feature-gated (`--features llama`, `--features api`), so the fixes in
-them are *reasoned*, not compiled — the same caveat as the rest of this document, and sharper
-here, because these two are the only files where no compiler has ever run even in principle.
+Both of those files are feature-gated (`--features llama`, `--features api`). They now
+typecheck and their tests pass: the `llama` run compiles against `llama-cpp-2 0.1.156` after
+the `ffi` sampling change described under "Remaining gaps", and the `api` run covers the
+five tests above. Compilation does not exercise a model; see the limits at the top.
 
 `scorer.rs` also carried a false invariant: `review()`'s doc claimed every non-score path
 routed through it, when the parse path increments the counter directly. The counts were
@@ -434,9 +443,12 @@ The whole suite runs with no model, no network, and no feature flag: the `rules`
 omits `malformed` so that the degradation scenario's pinned backend can be checked to *fail
 loudly* rather than silently falling back to the rule engine and reporting that nothing
 degraded. `api.rs`'s tests are pure functions over hand-built `NodeSnapshot`s and bind no
-socket. `scg-server` now has 22 tests.
+socket. `scg-server` now has 26 tests.
 
-`frontend/` remains unread and has never been typechecked.
+`frontend/` has now been installed, typechecked, built, and driven end to end by
+`scripts/dashboard-smoke.mjs`. The build emits one 808.22 kB chunk warning.
+had the same file-by-file read as `scg-core`, so "it passes typecheck and the browser test"
+is the claim, not "every branch was reviewed".
 
 ## Documentation
 
@@ -447,18 +459,45 @@ asserted. Where a doc previously stated a figure that the code does not produce 
 not print — the figure was removed rather than adjusted, because the fix for an invented
 number is deletion.
 
-No document in this repository states a precision, recall, latency, or cost value. That is
-not a gap to be filled in by hand later: those values come from `scg-eval`'s report, and
-the first place any of them should appear is in that report's output.
+The repository now states measured figures, and each one is traceable to
+[`reports/heldout.txt`](../reports/heldout.txt), produced by `scg-eval` on the seeded
+held-out split. They are labelled as a rules baseline on synthetic data wherever they
+appear; none is a model-backed or real-world result, and the report is the authority if a
+doc and the report ever disagree.
 
 | doc | what it is |
 | --- | --- |
-| [`BUILD.md`](../BUILD.md) | how to build and run it, in four tiers by what the machine already has. Tier 1 needs no CMake, no C++ toolchain, no model, and no network |
+| [`BUILD.md`](../BUILD.md) | how to build and run it, in five tiers by what the machine already has. Tier 1 needs no CMake, no C++ toolchain, no model, and no network |
 | [`architecture.md`](architecture.md) | actor boundaries, the locality constraint, and why the reorganizer cannot mutate a node |
 | [`build-plan.md`](build-plan.md) | dependency order, and the explicit do-not-add list |
 | [`evaluation.md`](evaluation.md) | dataset design, split discipline, metrics, and the honest-comparison rules |
 | [`demo-script.md`](demo-script.md) | the seven-step live flow, including the household control |
 | this file | what has and has not been run |
+
+## Remaining gaps
+
+These are the honest edges of the verification above, in the order they matter:
+
+1. **No model has been run.** `llama` and `api` compile and pass their unit tests, but there
+   are no `.gguf` weights and no provider credential, so the local-vs-hosted comparison
+   column is empty. The rules baseline is the only measured column.
+2. **The measured detector is weak and run-sensitive.** The latest report's ring recall is
+   60.0% over all planted rings; `NoSharedInfra` and `SharedIpOnly` rings are 0%, and the
+   report names the cause rather than hiding it. Same-seed reruns have produced different
+   metrics because actor message order changes the cascade; quote the report from the run
+   being presented.
+3. **`scg-eval`'s `dataset.rs`, `harness.rs`, `report.rs`, and `main.rs` have no unit tests.**
+   The harness ran and produced a valid report, but a valid run is not coverage.
+4. **The dashboard is one 808.22 kB bundle.** It loads and the smoke test passes; the warning is
+   about transfer size, not a runtime failure.
+5. **The end-to-end checks are scripts, not CI.** `scripts/ws-smoke.mjs` and
+   `scripts/dashboard-smoke.mjs` are reproducible and documented, but nothing runs them on
+   every commit.
+6. **Windows-native execution is blocked by machine policy.** The WSL runners are the
+   workaround on this machine, and they are checked in under `scripts/`.
+7. **`llama-cpp-2` is a `0.1` range.** The lockfile now pins 0.1.156; a future `cargo
+   update` can move it and reintroduce the API drift that the `LlamaSampler` change fixed.
+   The `ffi` module is deliberately the only place that would need editing.
 
 ## Deliberately absent
 

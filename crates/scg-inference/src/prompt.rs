@@ -264,7 +264,14 @@ mod tests {
         // independent of the rule column and the comparison is worthless.
         let p = build(&ctx(EntityType::Device));
         let full = p.flat();
-        for leak in ["0.45", "0.18", "0.22", "UNCORROBORATED", "ceiling", "threshold"] {
+        for leak in [
+            "0.45",
+            "0.18",
+            "0.22",
+            "UNCORROBORATED",
+            "ceiling",
+            "threshold",
+        ] {
             assert!(
                 !full.contains(leak),
                 "the prompt leaks the rule engine's scoring policy: {leak:?}"

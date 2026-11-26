@@ -1,0 +1,22 @@
+{
+  "domain": "healthcare outbreak response",
+  "purpose": "Trace a reported exposure through shared care locations and encounter records.",
+  "mapping": {
+    "patient": "User",
+    "clinic": "Device",
+    "care encounter": "Transaction",
+    "external report": "ManualReport"
+  },
+  "ingest": {
+    "links": [
+      { "from": "patient-17", "from_type": "User", "to": "clinic-4", "to_type": "Device", "kind": "UsedDevice" },
+      { "from": "patient-18", "from_type": "User", "to": "clinic-4", "to_type": "Device", "kind": "UsedDevice" },
+      { "from": "patient-17", "from_type": "User", "to": "encounter-17", "to_type": "Transaction", "kind": "Involved" },
+      { "from": "patient-18", "from_type": "User", "to": "encounter-18", "to_type": "Transaction", "kind": "Involved" }
+    ],
+    "signals": [
+      { "node": "patient-17", "kind": "ManualReport" }
+    ],
+    "settle": true
+  }
+}

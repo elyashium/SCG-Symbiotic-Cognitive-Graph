@@ -169,10 +169,7 @@ impl MalformedRuntime {
     }
 
     pub fn with_responses(responses: Vec<String>) -> Self {
-        MalformedRuntime {
-            responses,
-            next: 0,
-        }
+        MalformedRuntime { responses, next: 0 }
     }
 }
 

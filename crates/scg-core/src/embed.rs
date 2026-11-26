@@ -176,14 +176,80 @@ impl Default for HashingEmbedder {
     }
 }
 
-/// Lowercased alphanumeric runs. Not a tokenizer worth defending in general — it is
-/// a tokenizer that behaves the same on every input, which is the property being
-/// bought here.
+fn is_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "a"
+            | "an"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "of"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "what"
+            | "which"
+            | "who"
+            | "whom"
+            | "how"
+            | "when"
+            | "where"
+            | "why"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
+            | "has"
+            | "have"
+            | "had"
+            | "not"
+            | "no"
+            | "so"
+            | "than"
+            | "too"
+            | "very"
+    )
+}
+
+/// Lowercased alphanumeric runs. Filters common function words when content
+/// tokens are present so short queries do not spend half their norm on "what/is/in".
 fn tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    let all: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_lowercase())
-        .collect()
+        .collect();
+    let content: Vec<String> = all.iter().filter(|t| !is_stopword(t)).cloned().collect();
+    if content.is_empty() {
+        all
+    } else {
+        content
+    }
 }
 
 impl HashingEmbedder {
@@ -272,8 +338,14 @@ mod tests {
         // test cannot catch that, so the guard is that no `RandomState` exists in this
         // module at all.
         let e = HashingEmbedder::new();
-        let a = vec_of(e.embed("chargeback disputes filed against merchant 41").await);
-        let b = vec_of(e.embed("chargeback disputes filed against merchant 41").await);
+        let a = vec_of(
+            e.embed("chargeback disputes filed against merchant 41")
+                .await,
+        );
+        let b = vec_of(
+            e.embed("chargeback disputes filed against merchant 41")
+                .await,
+        );
         assert_eq!(a, b);
     }
 
@@ -360,8 +432,14 @@ mod tests {
         // Sublinear tf. With raw counts the repeated word would swamp everything and
         // these two would look nearly identical.
         let e = HashingEmbedder::new();
-        let a = vec_of(e.embed(&format!("{} device fingerprint", "spam ".repeat(200))).await);
-        let b = vec_of(e.embed(&format!("{} chargeback ring", "spam ".repeat(200))).await);
+        let a = vec_of(
+            e.embed(&format!("{} device fingerprint", "spam ".repeat(200)))
+                .await,
+        );
+        let b = vec_of(
+            e.embed(&format!("{} chargeback ring", "spam ".repeat(200)))
+                .await,
+        );
         let sim = cosine_similarity(&a, &b);
         assert!(sim < 0.95, "{sim}");
     }

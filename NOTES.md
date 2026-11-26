@@ -1,0 +1,12 @@
+# Teaching notes
+
+- User wants broad, sustained understanding of SCG and its surrounding fields, to continue an ambitious project combining compute and memory for an actionable self-learning knowledge graph.
+- Mission is initialized from the user's explicit goal. Do not narrow it to fraud detection or revise it without confirmation.
+- User replied: choose the real tasks yourself; familiar with machine learning, newbie in Rust. Chosen teaching application: repository maintenance, starting with evidence-backed documentation correction, then verified code fixes. This is an exercise/application choice within the existing mission, not an engine implementation request.
+- Record the disclosed background; do not infer mastery of the new lesson from its creation.
+- On 2026-10-13, default workspace tests passed: CLI 25, core 95, eval 11, inference 109, ingest 36, server 22 = 298. Command: `C:\Users\techn\.cargo\bin\cargo.exe test --workspace --locked --offline --quiet`. Nonfatal unused-import/dead-code warnings. Optional `llama` and `api` feature tests were not run; frontend was not validated.
+- A fresh default CLI run ingested README.md (14 chunks stored across 14 memory nodes) and asked “What is actor isolation in SCG?”. It returned attributed excerpts, but its top three displayed excerpts did not directly answer actor isolation. This demonstrates a working path and a concrete retrieval weakness on one query, not an aggregate quality measurement.
+- README.md and docs/implementation-status.md say nothing has ever been compiled/run. That is stale relative to local artifacts and this session's executed tests. Existing project docs were left untouched; the atlas records the discrepancy.
+- Source comments sometimes overstate generality: swapping entity enum variants is not sufficient to change domains; scoring, signals, propagation semantics, evaluation labels, and UI assumptions also need review.
+- Next teaching move: inspect the user's answer to the lesson's recall question, then teach event propagation or retrieval based on their demonstrated understanding and chosen application.
+- Lessons now have browser draft storage and a Markdown answer export. At the start of subsequent teaching sessions, inspect `answers/*.md` for unreviewed submissions; read the written explanation, give feedback, then add a learning record only when warranted. Browser-only drafts are not workspace evidence. The user must save the exported file in this workspace; no automatic notification or background review exists.

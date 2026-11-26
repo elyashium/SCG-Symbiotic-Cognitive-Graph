@@ -1,5 +1,31 @@
 # Demo fixtures
 
+## Mapped domain fixtures
+
+Three additional fixtures exercise the same graph, memory, agent, and metabolism
+mechanisms with different domain labels:
+
+| fixture | primary mapping | shared resource | external evidence mapping |
+| --- | --- | --- | --- |
+| [`domains/healthcare-outbreak.json`](domains/healthcare-outbreak.json) | patient â†’ `User` | clinic â†’ `Device` | report â†’ `ManualReport` |
+| [`domains/cyber-lateral-movement.json`](domains/cyber-lateral-movement.json) | host â†’ `Device` | jump infrastructure â†’ `Ip` | alert â†’ `ManualReport` |
+| [`domains/supply-chain-recall.json`](domains/supply-chain-recall.json) | distributor â†’ `User` | warehouse â†’ `Device` | quality report â†’ `ManualReport` |
+
+Import each fixture through the public API and check that every edge, signal, and
+settle result is accepted:
+
+```bash
+node scripts/domain-scenario-smoke.mjs
+```
+
+These are ontology-mapping and lifecycle demonstrations. The scorer still uses the
+current SCG entity and signal vocabulary, including fraud-derived `UsedDevice`,
+`UsedIp`, and `UsedCard` weights. A passing fixture proves that ingest, graph
+coordination, evidence propagation, memory retrieval, and bounded agent delegation
+run on the mapped structures; it does not establish clinical, cybersecurity, or
+supply-chain detection accuracy. Those domains need their own signal definitions,
+scorer policy, labels, and held-out datasets before accuracy claims are appropriate.
+
 Two labelled inputs for `POST /api/ingest`, and the reason there are two of them.
 
 ```bash

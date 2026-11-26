@@ -147,7 +147,10 @@ impl Session {
             if name.is_some() {
                 // One name cannot stand for many documents, and silently applying it to
                 // the first file would file the rest under names the user did not choose.
-                println!("`as <name>` names one document; {} is a directory", root.display());
+                println!(
+                    "`as <name>` names one document; {} is a directory",
+                    root.display()
+                );
                 return Ok(true);
             }
             let found = walk(&root).await;
@@ -175,7 +178,10 @@ impl Session {
                 Some(r) => {
                     println!("  {}", r.summary());
                     for s in &r.skipped {
-                        println!("    skipped {} ({} chars): {}", s.chunk_id, s.chars, s.reason);
+                        println!(
+                            "    skipped {} ({} chars): {}",
+                            s.chunk_id, s.chars, s.reason
+                        );
                     }
                     reports.push(r);
                 }
@@ -449,7 +455,11 @@ impl Session {
         };
         print_snapshot(&s);
         if audit {
-            println!("\naudit ({} entries, {} dropped):", s.audit.len(), s.audit_dropped);
+            println!(
+                "\naudit ({} entries, {} dropped):",
+                s.audit.len(),
+                s.audit_dropped
+            );
             for e in &s.audit {
                 println!("  {}", e.summary());
             }
@@ -513,13 +523,23 @@ impl Session {
         println!(
             "memory: {} indexed nodes, {} placements ({} existing / {} spawned), \
              {} searches, {} width mismatches",
-            m.indexed, m.placements, m.placed_into_existing, m.spawned, m.searches, m.dim_mismatches
+            m.indexed,
+            m.placements,
+            m.placed_into_existing,
+            m.spawned,
+            m.searches,
+            m.dim_mismatches
         );
         let a = self.engine.agents().stats();
         println!(
             "agents: {} started, {} finished, {} answered, {} needs-review, {} declined, \
              {} running, {} model calls",
-            a.started, a.finished, a.answered, a.needs_review, a.declined, a.running,
+            a.started,
+            a.finished,
+            a.answered,
+            a.needs_review,
+            a.declined,
+            a.running,
             a.inference_calls
         );
         println!(
@@ -656,7 +676,12 @@ fn print_snapshot(s: &NodeSnapshot) {
     if !s.chunks.is_empty() {
         println!("  {} chunks:", s.chunks.len());
         for c in &s.chunks {
-            println!("    {:<20} {:>5} chars  {}", c.id, c.chars, first_line(&c.text, 90));
+            println!(
+                "    {:<20} {:>5} chars  {}",
+                c.id,
+                c.chars,
+                first_line(&c.text, 90)
+            );
         }
     }
 }

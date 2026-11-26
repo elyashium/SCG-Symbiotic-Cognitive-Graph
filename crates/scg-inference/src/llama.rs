@@ -57,6 +57,7 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel, Special};
+use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
 /// Context window. Must comfortably exceed the largest prompt
@@ -434,23 +435,23 @@ mod ffi {
             .map_err(|e| RuntimeError::Backend(format!("batch build failed at {pos}: {e}")))
     }
 
-    pub fn decode(ctx: &mut LlamaContext<'static>, batch: &mut LlamaBatch) -> Result<(), RuntimeError> {
+    pub fn decode(
+        ctx: &mut LlamaContext<'static>,
+        batch: &mut LlamaBatch,
+    ) -> Result<(), RuntimeError> {
         ctx.decode(batch)
             .map_err(|e| RuntimeError::Backend(format!("decode failed: {e}")))
     }
 
     /// Argmax over the logits at `idx`.
     ///
-    /// The two-statement form is load-bearing: `candidates_ith` borrows the context
-    /// immutably and `sample_token_greedy` needs it mutably, so the candidate array
-    /// has to be materialised — and the borrow ended — before sampling. Written as
-    /// one expression this does not compile.
-    pub fn greedy(ctx: &mut LlamaContext<'static>, idx: i32) -> LlamaToken {
-        let candidates = llama_cpp_2::token::data_array::LlamaTokenDataArray::from_iter(
-            ctx.candidates_ith(idx),
-            false,
-        );
-        ctx.sample_token_greedy(candidates)
+    /// `llama-cpp-2` 0.1.156 moved sampling off `LlamaContext` and onto
+    /// `LlamaSampler`, which owns the C `llama_sampler` pointer. Greedy carries no
+    /// state between tokens, so a fresh sampler per call is both correct and cheap;
+    /// the alternative, caching one on `LlamaRuntime`, would add a lifetime to the
+    /// runtime for no behavioural difference.
+    pub fn greedy(ctx: &LlamaContext<'static>, idx: i32) -> LlamaToken {
+        LlamaSampler::greedy().sample(ctx, idx)
     }
 }
 

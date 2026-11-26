@@ -95,6 +95,7 @@ const SHAPES: Record<EntityType, string> = {
   Ip: "diamond",
   Card: "triangle",
   Transaction: "hexagon",
+  Memory: "database",
 };
 
 export const ENTITY_SHAPE_LEGEND: [EntityType, string][] = [
@@ -103,6 +104,7 @@ export const ENTITY_SHAPE_LEGEND: [EntityType, string][] = [
   ["Ip", "diamond"],
   ["Card", "triangle"],
   ["Transaction", "hexagon"],
+  ["Memory", "database"],
 ];
 
 interface VisNode {

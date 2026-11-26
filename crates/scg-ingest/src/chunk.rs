@@ -81,7 +81,15 @@ const SEPARATOR_CHARS: usize = 2;
 /// How a chunk's end was chosen. Ordered worst-last, so the weakest boundary inside a
 /// chunk is the `max` of its parts.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, serde::Serialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
     serde::Deserialize,
 )]
 pub enum Boundary {
@@ -807,7 +815,10 @@ mod tests {
             .take(40)
             .collect();
         assert_eq!(paragraph.chars().count(), 40);
-        let doc = (0..8).map(|_| paragraph.clone()).collect::<Vec<_>>().join("\n\n");
+        let doc = (0..8)
+            .map(|_| paragraph.clone())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let out = chunk_document(&doc, &cfg(40, 20));
         assert_eq!(out.len(), 8, "{out:#?}");
         // And the overlap is real, not zero — otherwise the loop is not exercised.
@@ -818,7 +829,10 @@ mod tests {
     fn a_short_tail_is_merged_back_rather_than_left_alone() {
         // A 21-character final chunk outranks the paragraph that explains it, because
         // cosine similarity is scale-free.
-        let doc = format!("{}\n\nA short closing note.", paragraph_of(17, "settlement"));
+        let doc = format!(
+            "{}\n\nA short closing note.",
+            paragraph_of(17, "settlement")
+        );
         let out = chunk_document(
             &doc,
             &ChunkConfig {
@@ -836,7 +850,10 @@ mod tests {
     fn a_short_tail_is_kept_when_merging_would_breach_the_cap() {
         // Same document, same target; only the cap differs. Losing text to a silent clip
         // is worse than an undersized chunk.
-        let doc = format!("{}\n\nA short closing note.", paragraph_of(17, "settlement"));
+        let doc = format!(
+            "{}\n\nA short closing note.",
+            paragraph_of(17, "settlement")
+        );
         let out = chunk_document(
             &doc,
             &ChunkConfig {
@@ -859,7 +876,11 @@ mod tests {
         let out = chunk_document(doc, &ChunkConfig::default());
         assert_eq!(out.len(), 1, "{out:#?}");
         assert!(!out[0].text.contains('\r'), "{:?}", out[0].text);
-        assert!(out[0].text.contains("Second paragraph"), "{:?}", out[0].text);
+        assert!(
+            out[0].text.contains("Second paragraph"),
+            "{:?}",
+            out[0].text
+        );
     }
 
     #[test]

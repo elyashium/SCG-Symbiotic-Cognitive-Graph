@@ -212,7 +212,7 @@ pub struct Edge {
     /// How much this edge should count when the local gate sums pressure.
     /// A shared card weighs more than a shared IP because cafés exist.
     pub weight: f32,
-    /// Present only for `EdgeType::Implicit`.
+    /// Present for similarity-derived `Implicit` and `Related` edges.
     pub similarity: Option<f32>,
 }
 
@@ -381,9 +381,7 @@ pub enum InferenceOutcome {
     },
     /// The terminal state for anything unparseable, non-finite, timed out, or
     /// otherwise not trustworthy. Never a panic, never a silent 0.0.
-    NeedsHumanReview {
-        reason: String,
-    },
+    NeedsHumanReview { reason: String },
 }
 
 impl InferenceOutcome {
@@ -672,11 +670,7 @@ pub fn structural_embedding(
         v[EDGE_HIST_BASE + e.kind.index()] += 1.0;
     }
     if degree > 0.0 {
-        for slot in v
-            .iter_mut()
-            .skip(EDGE_HIST_BASE)
-            .take(EdgeType::ALL.len())
-        {
+        for slot in v.iter_mut().skip(EDGE_HIST_BASE).take(EdgeType::ALL.len()) {
             *slot /= degree;
         }
     }
@@ -700,7 +694,7 @@ pub fn structural_embedding(
     v[s + 7] = (implicit + 1.0).ln() / 3.0;
     v[s + 8] = (age_secs.max(0.0) + 1.0).ln() / 12.0;
     v[s + 9] = mean_w;
-    v[s + 10] = 1.0;
+    v[s + 10] = 0.15;
 
     l2_normalize(&mut v);
     v

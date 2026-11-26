@@ -139,7 +139,11 @@ fn parse_one(candidate: &str) -> Result<InferenceOutcome, String> {
     let score: f64 = match field {
         Value::Number(n) => match n.as_f64() {
             Some(f) => f,
-            None => return Err(format!("`{KEY_SCORE}` is a number this parser cannot read: {n}")),
+            None => {
+                return Err(format!(
+                    "`{KEY_SCORE}` is a number this parser cannot read: {n}"
+                ))
+            }
         },
         // A quoted number is a formatting variance rather than a different answer,
         // so it is accepted — and recorded, because a backend that quotes its
@@ -365,7 +369,10 @@ mod tests {
 
     #[test]
     fn a_non_numeric_score_escalates() {
-        assert!(review_reason(&parse_outcome(r#"{"fraud_score": "very high"}"#)).contains("not a number"));
+        assert!(
+            review_reason(&parse_outcome(r#"{"fraud_score": "very high"}"#))
+                .contains("not a number")
+        );
         assert!(review_reason(&parse_outcome(r#"{"fraud_score": null}"#)).contains("null"));
         assert!(review_reason(&parse_outcome(r#"{"fraud_score": [0.9]}"#)).contains("array"));
     }
@@ -376,7 +383,10 @@ mod tests {
         assert_eq!(out.score(), Some(0.61));
         match out {
             InferenceOutcome::Scored { signals, .. } => {
-                assert!(signals.iter().any(|s| s == "score_was_quoted"), "{signals:?}")
+                assert!(
+                    signals.iter().any(|s| s == "score_was_quoted"),
+                    "{signals:?}"
+                )
             }
             other => panic!("expected a score: {other:?}"),
         }

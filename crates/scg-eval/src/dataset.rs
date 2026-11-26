@@ -477,7 +477,14 @@ impl<'a> CohortBuilder<'a> {
         *e = *e || fraud;
     }
 
-    fn link(&mut self, a: &NodeId, a_type: EntityType, b: &NodeId, b_type: EntityType, kind: EdgeType) {
+    fn link(
+        &mut self,
+        a: &NodeId,
+        a_type: EntityType,
+        b: &NodeId,
+        b_type: EntityType,
+        kind: EdgeType,
+    ) {
         self.records.push(Record::Link {
             a: a.clone(),
             a_type,
@@ -521,7 +528,13 @@ impl<'a> CohortBuilder<'a> {
         self.txn_seq += 1;
         let txn = self.id(&format!("txn{}", self.txn_seq));
         self.label(&txn, fraud);
-        self.link(user, EntityType::User, &txn, EntityType::Transaction, EdgeType::Initiated);
+        self.link(
+            user,
+            EntityType::User,
+            &txn,
+            EntityType::Transaction,
+            EdgeType::Initiated,
+        );
         for (id, t) in infra {
             self.link(&txn, EntityType::Transaction, id, *t, EdgeType::Involved);
         }
@@ -549,7 +562,11 @@ impl<'a> CohortBuilder<'a> {
             if shared_types.contains(&t) {
                 continue;
             }
-            let own = self.id(&format!("{}-own-{}", user_suffix(user), t.as_str().to_lowercase()));
+            let own = self.id(&format!(
+                "{}-own-{}",
+                user_suffix(user),
+                t.as_str().to_lowercase()
+            ));
             self.label(&own, fraud);
             self.link(user, EntityType::User, &own, t, edge);
             infra.push((own, t));

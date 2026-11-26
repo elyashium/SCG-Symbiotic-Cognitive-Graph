@@ -312,12 +312,7 @@ fn request(
 fn connect(url: &HttpUrl, timeout: Duration) -> Result<TcpStream, HttpError> {
     let addrs = (url.host.as_str(), url.port)
         .to_socket_addrs()
-        .map_err(|e| {
-            HttpError::Io(format!(
-                "could not resolve {}: {e}",
-                url.authority()
-            ))
-        })?;
+        .map_err(|e| HttpError::Io(format!("could not resolve {}: {e}", url.authority())))?;
 
     let mut last: Option<String> = None;
     for addr in addrs {
@@ -529,9 +524,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]

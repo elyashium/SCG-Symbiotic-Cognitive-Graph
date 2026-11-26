@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SCG · Working glossary</title><link rel="stylesheet" href="../assets/course.css"></head><body><main><header><div class="eyebrow">SCG field reference · Vocabulary</div><h1>Words with boundaries.</h1><p class="lead">Use these meanings throughout the course. Several tempting synonyms describe different mechanisms.</p><nav><a href="project-atlas.html">Project atlas</a><a href="curriculum.html">Learning path</a><a href="../lessons/0001-memory-that-can-react.html">Lesson 01</a></nav></header>
+<div class="scroll"><table><thead><tr><th>Term</th><th>Meaning in this course</th></tr></thead><tbody>
+<tr><td>Actor / node</td><td>A task that exclusively owns local state and processes mailbox messages. A node is not a dedicated CPU or a language model.</td></tr>
+<tr><td>Agent</td><td>A bounded goal-directed task. Current SCG agents retrieve and answer; future acting agents would need an explicit execution interface.</td></tr>
+<tr><td>Mailbox</td><td>A queue of messages addressed to an actor. Sequential handling simplifies its local state; queues still consume memory.</td></tr>
+<tr><td>Registry</td><td>SCG’s directory of node IDs, mailbox senders, and entity-type metadata, plus observability and accounting. It does not hold private node state.</td></tr>
+<tr><td>Event / message</td><td>An event is serializable domain input. A message can also carry a request/reply channel or shutdown control.</td></tr>
+<tr><td>Disclosure</td><td>A copy of information a node sends out voluntarily. It is a cached observation, not a live reference to that node.</td></tr>
+<tr><td>Locality</td><td>The boundary that puts state and its reaction logic under one owner. Hardware locality and distributed placement are separate concerns.</td></tr>
+<tr><td>Confidence / belief</td><td>The engine’s fraud-risk state. It is not automatically a calibrated probability and is not a universal measure of truth.</td></tr>
+<tr><td>Claim</td><td>A proposed statement about the world, with evidence and status. General claim lifecycle management is a proposed extension.</td></tr>
+<tr><td>Provenance</td><td>Where an observation or answer came from. A source ID enables inspection; it does not itself prove the answer follows from the source.</td></tr>
+<tr><td>Observed / inferred edge</td><td>An observed edge comes from input evidence. An inferred edge is a hypothesis from a procedure; similarity alone does not establish causality.</td></tr>
+<tr><td>Embedding</td><td>A numeric representation for comparison. SCG has distinct content and structural spaces; do not compare them interchangeably.</td></tr>
+<tr><td>Centroid</td><td>A normalized aggregate vector summarizing the chunks in a memory node. Useful for routing, but may hide distinct subtopics.</td></tr>
+<tr><td>Retrieval</td><td>Selecting relevant stored information. SCG first selects nodes using centroids, then asks those nodes to rank their chunks.</td></tr>
+<tr><td>RAG</td><td>Retrieval-augmented generation: retrieved external information conditions a model answer. SCG’s default reasoner is extractive, so that default path does not generate an LLM answer.</td></tr>
+<tr><td>GraphRAG</td><td>A family of graph-supported retrieval/generation approaches. Having a graph visualization does not establish multi-hop semantic retrieval.</td></tr>
+<tr><td>Self-organization</td><td>Changing structure or placement, such as clustering and similarity links. SCG includes these mechanisms; their usefulness needs measurement.</td></tr>
+<tr><td>Learning</td><td>An update that produces demonstrably better future task behavior. More memory or different topology alone is insufficient evidence.</td></tr>
+<tr><td>Memory-based adaptation</td><td>Changing future context through retained verified experiences while model parameters remain fixed.</td></tr>
+<tr><td>Continual learning</td><td>Learning across successive experience distributions, with attention to retaining earlier capabilities. Parameter updates require training and regression evaluation.</td></tr>
+<tr><td>Action / receipt</td><td>An operation with effects beyond answering; its receipt records what actually ran and happened. Neither is currently a general SCG capability.</td></tr>
+<tr><td>Audit / durability</td><td>Audit describes a recorded decision history. Durability means committed state survives failures. SCG’s in-memory audit is not durable storage.</td></tr>
+<tr><td>Backpressure</td><td>Making admission respond to downstream capacity. A bounded inference queue does not bound every other queue in the graph.</td></tr>
+<tr><td>Quiescence</td><td>A point where tracked work has settled. Useful for a repeatable snapshot; not a globally atomic distributed transaction.</td></tr>
+<tr><td>Ablation / baseline</td><td>An ablation disables one mechanism to isolate its effect. A baseline is an alternative system used for comparison under the same workload.</td></tr>
+</tbody></table></div>
+<h2>Rust symbols you will actually meet</h2><div class="scroll"><table><thead><tr><th>Code</th><th>Reading</th></tr></thead><tbody>
+<tr><td><code>struct</code></td><td>A named data shape, such as a node or configuration.</td></tr>
+<tr><td><code>enum</code> / <code>match</code></td><td>A value with one of several variants; branch over those variants. SCG uses this for events and explicit failure outcomes.</td></tr>
+<tr><td><code>&amp;T</code> / <code>&amp;mut T</code></td><td>Borrow a value, or exclusively borrow it for mutation. This becomes concrete in actor handlers.</td></tr>
+<tr><td><code>move</code></td><td>Capture ownership into a closure or async block. Follow which task becomes responsible for a value.</td></tr>
+<tr><td><code>Arc&lt;T&gt;</code></td><td>Reference-counted shared ownership across threads. It does not on its own permit mutable access to the contained value.</td></tr>
+<tr><td><code>trait</code> / <code>dyn Trait</code></td><td>A behavior contract / a runtime-selected implementation. Read SCG’s <code>Scorer</code>, <code>Reasoner</code>, and <code>TextEmbedder</code> this way.</td></tr>
+<tr><td><code>async</code> / <code>.await</code></td><td>A task can suspend until work is ready. An async declaration does not make CPU-heavy computation stop blocking a runtime worker.</td></tr>
+<tr><td><code>mpsc</code> / <code>oneshot</code></td><td>Many senders to one receiving queue / a single-value reply channel.</td></tr>
+<tr><td><code>Send</code> / <code>Sync</code></td><td>Type-level constraints concerning transfer and shared references across threads; learn them while following worker-pool boundaries.</td></tr>
+</tbody></table></div><footer>Foundations: <a href="https://doc.rust-lang.org/book/ch16-02-message-passing.html">Rust message passing</a>, <a href="https://tokio.rs/tokio/tutorial/channels">Tokio channels</a>, and <a href="https://www.w3.org/TR/rdf11-concepts/">W3C graph concepts</a>. Definitions specific to SCG are grounded in its source. Ask the teacher about any unfamiliar term.</footer></main></body></html>

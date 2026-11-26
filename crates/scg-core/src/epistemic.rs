@@ -106,10 +106,7 @@ impl VectorIndex for BruteForceIndex {
                 (other_id.clone(), cosine_similarity(vector, other_vec))
             })
             .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(k);
         scored
     }
@@ -165,7 +162,9 @@ pub fn spawn_reorganizer_with(
                         // of being wrong is silent (budgets consumed by meaningless
                         // edges) rather than loud, and a second check costs one
                         // comparison per fingerprint. See the module docs.
-                        if p.entity_type == EntityType::Memory {
+                        if p.entity_type == EntityType::Memory
+                            || p.entity_type == EntityType::Transaction
+                        {
                             continue;
                         }
                         batch.insert(p.node_id.clone(), p);

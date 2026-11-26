@@ -306,8 +306,12 @@ mod tests {
 
     #[test]
     fn a_normal_completion_is_extracted() {
-        let raw = r#"{"choices":[{"message":{"role":"assistant","content":"{\"fraud_score\":0.8}"}}]}"#;
-        assert_eq!(extract_content(raw).ok().as_deref(), Some("{\"fraud_score\":0.8}"));
+        let raw =
+            r#"{"choices":[{"message":{"role":"assistant","content":"{\"fraud_score\":0.8}"}}]}"#;
+        assert_eq!(
+            extract_content(raw).ok().as_deref(),
+            Some("{\"fraud_score\":0.8}")
+        );
     }
 
     #[test]

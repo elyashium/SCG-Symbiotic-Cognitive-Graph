@@ -25,7 +25,10 @@
 //! handling, because an emptied graph answers "no such node", and that is true.
 
 use crate::scenarios::{self, Planted, Scenario};
-use scg_core::{Engine, EngineConfig, ObservabilityEvent, Scorer};
+use scg_core::{
+    Engine, EngineConfig, HashingEmbedder, KnowledgeLedger, ObservabilityEvent, Reasoner, Scorer,
+};
+use scg_ingest::Ingestor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -45,6 +48,15 @@ const SETTLE_STABLE: usize = 6;
 /// One running graph and the identity of the backend behind it.
 pub struct Session {
     pub engine: Engine,
+    /// Uses the running engine's graph and embedder so stored chunks are queryable
+    /// by agents in this same generation.
+    pub ingestor: Arc<Ingestor>,
+    /// Generation-scoped facts and deterministic action proposals. It stores no
+    /// unverified document content; fact citations are validated against graph chunks.
+    pub knowledge: tokio::sync::Mutex<KnowledgeLedger>,
+    /// Same configured reasoner used by bounded agents. It may suggest facts, but
+    /// candidates still pass server-side provenance checks and human confirmation.
+    pub reasoner: Arc<dyn Reasoner>,
     /// From `Scorer::name()`, so the UI and every audit entry agree on what produced
     /// a score: `"rules"`, `"model:stub-no-model"`,
     /// `"model:llama.cpp:qwen2.5-3b-instruct-q4_k_m:chatml"`.
@@ -89,6 +101,7 @@ pub type ScorerBuilder =
 pub struct AppState {
     session: Arc<RwLock<Arc<Session>>>,
     build_scorer: ScorerBuilder,
+    reasoner: Arc<dyn Reasoner>,
     default_spec: String,
     cfg: Arc<EngineConfig>,
     generation: Arc<AtomicU64>,
@@ -99,6 +112,7 @@ impl AppState {
         cfg: EngineConfig,
         default_spec: String,
         build_scorer: ScorerBuilder,
+        reasoner: Arc<dyn Reasoner>,
     ) -> anyhow::Result<Self> {
         let cfg = Arc::new(cfg);
         let generation = Arc::new(AtomicU64::new(0));
@@ -106,12 +120,14 @@ impl AppState {
             &cfg,
             &default_spec,
             &build_scorer,
+            &reasoner,
             generation.fetch_add(1, Ordering::SeqCst),
             None,
         )?);
         Ok(AppState {
             session: Arc::new(RwLock::new(session)),
             build_scorer,
+            reasoner,
             default_spec,
             cfg,
             generation,
@@ -122,10 +138,6 @@ impl AppState {
     /// anything with it, which is what keeps a reset from blocking readers.
     pub async fn session(&self) -> Arc<Session> {
         Arc::clone(&*self.session.read().await)
-    }
-
-    pub fn config(&self) -> &EngineConfig {
-        &self.cfg
     }
 
     pub fn default_spec(&self) -> &str {
@@ -165,6 +177,7 @@ impl AppState {
             &self.cfg,
             &spec,
             &self.build_scorer,
+            &self.reasoner,
             self.generation.fetch_add(1, Ordering::SeqCst),
             scenario,
         )?);
@@ -247,17 +260,27 @@ fn new_session(
     cfg: &Arc<EngineConfig>,
     spec: &str,
     build: &ScorerBuilder,
+    reasoner: &Arc<dyn Reasoner>,
     generation: u64,
     scenario: Option<Scenario>,
 ) -> anyhow::Result<Session> {
     let scorer = build(spec)?;
     let scorer_name = scorer.name();
-    let engine = Engine::start((**cfg).clone(), scorer);
+    let engine = Engine::start_with(
+        (**cfg).clone(),
+        scorer,
+        Arc::clone(reasoner),
+        Arc::new(HashingEmbedder::new()),
+    );
+    let ingestor = Arc::new(Ingestor::new(engine.graph.clone(), engine.embedder()));
     engine.registry.emit(ObservabilityEvent::Notice {
         message: format!("graph {generation} started on scorer {scorer_name}"),
     });
     Ok(Session {
         engine,
+        ingestor,
+        knowledge: tokio::sync::Mutex::new(KnowledgeLedger::default()),
+        reasoner: Arc::clone(reasoner),
         scorer_name,
         scorer_spec: spec.to_string(),
         scenario,
@@ -301,8 +324,37 @@ mod tests {
         })
     }
 
+    fn extractive_reasoner() -> Arc<dyn Reasoner> {
+        Arc::new(scg_core::ExtractiveReasoner::new())
+    }
+
     fn state() -> AppState {
-        AppState::new(quiet_cfg(), "rules".into(), builder()).expect("rules always builds")
+        AppState::new(
+            quiet_cfg(),
+            "rules".into(),
+            builder(),
+            extractive_reasoner(),
+        )
+        .expect("rules always builds")
+    }
+
+    #[tokio::test]
+    async fn reset_keeps_the_configured_agent_reasoner() {
+        let reasoner: Arc<dyn Reasoner> =
+            Arc::new(scg_core::AlwaysReviewReasoner::new("test reasoner"));
+        let st = AppState::new(quiet_cfg(), "rules".into(), builder(), reasoner.clone())
+            .expect("rules and reasoner build");
+        assert_eq!(
+            st.session().await.engine.agents().reasoner_name(),
+            reasoner.name()
+        );
+
+        let fresh = st
+            .reset(None, None)
+            .await
+            .expect("reset keeps configuration");
+        assert_eq!(fresh.engine.agents().reasoner_name(), reasoner.name());
+        fresh.engine.stop().await;
     }
 
     /// A typo'd model path is a 400, not a destroyed graph. `new_session` runs to
@@ -447,7 +499,13 @@ mod tests {
     /// alone, because the pin is only meaningful if the reset actually honours it.
     #[tokio::test]
     async fn the_degradation_scenario_arrives_on_the_backend_it_pins() {
-        let st = AppState::new(quiet_cfg(), "rules".into(), builder()).expect("builds");
+        let st = AppState::new(
+            quiet_cfg(),
+            "rules".into(),
+            builder(),
+            extractive_reasoner(),
+        )
+        .expect("builds");
 
         // `malformed` is not in this test's ladder, so the swap must fail loudly
         // rather than silently running the degradation demo on the rule engine and
@@ -458,7 +516,10 @@ mod tests {
             "a pinned backend that cannot be built must not fall back"
         );
         let sess = st.session().await;
-        assert_eq!(sess.scorer_spec, "rules", "the original survives the failure");
+        assert_eq!(
+            sess.scorer_spec, "rules",
+            "the original survives the failure"
+        );
         sess.engine.stop().await;
     }
 }

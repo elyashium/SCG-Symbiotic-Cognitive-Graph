@@ -4,18 +4,50 @@
 
 SCG is a defense-only prototype for detecting synthetic fraud and abuse rings. Its goal is not to make a generic “AI database” claim; it is to test one concrete proposition:
 
+Fraud remains the measured reference domain. Healthcare, cybersecurity, and supply-chain
+fixtures show how the graph topology, memory, metabolism, and agents can be reused; they do
+not yet have domain-specific accuracy results.
+
+Documents are chunked into graph memory. Evidence-linked candidate facts can be checked
+against exact stored excerpts and passed through deterministic rules that create allowlisted,
+approval-gated action proposals. A configured generation reasoner can suggest general fact
+triples; the server checks each quote and subject against the stored chunk. Without a model,
+a deterministic allowlist scan still suggests operational actions. A person reviews every
+candidate and confirms the fact. Approved proposals can run through a deterministic local
+simulator; no external actions are executed.
+
 > Detection improves when a chargeback or risk signal causes affected entities to reason locally through mailbox events, rather than waiting for an external scheduled service to scan the whole graph.
 
 ## Status
 
-**Nothing in this repository has been compiled or run yet.** All six crates and the
-dashboard are written; no `cargo build`, no `cargo test`, and no `npm install` has happened.
-Consequently there is no precision, recall, latency, or cost figure anywhere in this repo,
-and there should not be one until `scg-eval` has produced it. See
-[implementation status](docs/implementation-status.md) for what that means in practice, and
-which two files the default build does not even typecheck.
+The workspace builds, the tests pass, and the evaluation report exists. Verified on
+2026-11-26 with Rust 1.100.0 on Ubuntu 24.04 (WSL). Windows Smart App Control blocks newly
+linked unsigned executables on this machine, so the Rust checks run under WSL.
 
-<img width="1312" height="812" alt="image" src="https://github.com/user-attachments/assets/02c00f58-e825-4b8d-8383-5e21556cfb3e" />
+| check | result |
+| --- | --- |
+| `cargo check --workspace --all-targets` | pass |
+| `cargo test --workspace` | **321 passed, 0 failed** |
+| `cargo test -p scg-inference --features api` | 115 passed, 0 failed |
+| `cargo test -p scg-inference --features llama` | 115 passed, 0 failed |
+| `scripts/wsl-build.sh` | pass: release CLI, server, and eval binaries |
+| `npm run typecheck` / `npm run build` | pass (one 808.22 kB chunk warning) |
+| `node scripts/ws-smoke.mjs` | pass: required frames, no lag, no residual in-flight |
+| `node scripts/dashboard-smoke.mjs` | pass: six scenarios plus dashboard ingest, extraction, citation, solve, approval, and no console/network errors |
+| `node scripts/domain-scenario-smoke.mjs` | pass: healthcare, cyber, and supply-chain fixture imports |
+| `node scripts/presentation-smoke.mjs` | pass: supply-chain graph, cited fact, deterministic proposal, approval, local simulation, cited agent answer |
+
+The current rules-baseline report is [`reports/heldout.txt`](reports/heldout.txt), with its
+machine-readable sibling at [`reports/heldout.json`](reports/heldout.json). It uses a
+seeded synthetic dataset, but the actors process messages concurrently, so a repeated run
+can produce different metrics even with the same seed. Read and quote the report generated
+for the presentation rather than copying a previous run's numbers. These are not
+real-world results. The local-vs-API model comparison has not been run because no model
+server or GGUF weights are installed here; the `api` and `llama` backends compile and their
+tests pass. Server agents default to the no-model extractive reasoner; pass
+`--agent-reasoner <spec>` to use a planning model and enable child-agent coordination.
+
+<img width="1424" height="812" alt="SCG dashboard after the sharded-ring scenario" src="docs/dashboard.png" />
 
 ## What makes SCG different
 
@@ -54,7 +86,7 @@ There is no central loop that repeatedly asks “which nodes should I score now?
 | [`examples/scenarios`](examples/scenarios) | Small labelled demonstration fixtures only. |
 | [`models`](models) | Local model download location; weights are Git-ignored. The structural fingerprint the reorganizer indexes is 24 floats computed in-process from a node's own topology — that one never needs a model. Document retrieval is a separate vector space and defaults to in-process hashing. |
 
-[BUILD.md](BUILD.md) is the build and run guide, in four tiers by what your machine has
+[BUILD.md](BUILD.md) is the build and run guide, in five tiers by what your machine has
 installed. Tier 1 — `cargo build --workspace && cargo run -p scg-cli` — needs no CMake, no
 C++ toolchain, and no model.
 
@@ -69,20 +101,25 @@ C++ toolchain, and no model.
 
 Read [Architecture](docs/architecture.md) for the actor boundaries and [Evaluation](docs/evaluation.md) for the held-out measurement protocol.
 
-[Interview prep](docs/interview-prep.md) is the same material in question-and-answer form: the design derived from first principles, the internals with the code that implements them, and the questions this design invites — including the ones where the honest answer is that nothing has been measured yet.
+[Interview prep](docs/interview-prep.md) covers the design and implementation in question-and-answer form. Its historical status statements predate the verification summarized here; use this README and the current run report for present status.
 
-## Evidence expected from a run
+## Evidence from the run
 
-SCG should report, from the same reproducible evaluation harness:
+`scg-eval` produced [`reports/heldout.txt`](reports/heldout.txt) (and its JSON sibling) from
+a seeded synthetic dataset with a tuning/held-out split. The generated dataset is
+reproducible from its seed; the concurrent actor cascade is not bit-for-bit reproducible,
+so metric values should be taken from the specific report being presented:
 
-- precision, recall, F1, and false-positive rate on the held-out split;
-- latency for a fixed workload and the exact configuration used;
-- a list of missed rings and the reason each was missed;
+- node precision, recall, and F1 on the held-out split, with false positives broken out
+  by legitimate pattern;
+- latency and diagnosis counts for the fixed workload, with the exact configuration;
+- every missed ring, with a cause read from the audit log;
 - how many nodes reached their diagnosis budget;
-- an audit record for a flagged decision; and
+- audit records for flagged decisions; and
 - a malformed-inference demonstration that ends in `NeedsHumanReview`.
 
-No performance or quality values are claimed here until they are measured by `scg-eval`.
+Nothing in this repository states a real-world or model-backed result: the comparison
+column requires a model run, and there is none yet.
 
 ## Scope and limitations
 
@@ -132,6 +169,22 @@ cd frontend && npm install && npm run dev
 
 Then open <http://localhost:5173>. The vite dev server proxies both `/api` and `/ws`, so
 the page and the API share an origin and CORS stays out of the normal path.
+
+With both processes running, the two smoke tests exercise the parts a build cannot:
+
+```bash
+node scripts/ws-smoke.mjs          # connects to :8080/ws, plants a scenario, checks the stream
+node scripts/dashboard-smoke.mjs   # headless Edge: renders the page and checks all six scenarios
+```
+
+On this Windows machine, use the WSL runners instead of native `cargo`: Smart App Control
+blocks freshly compiled unsigned executables with `os error 4551`.
+
+```bash
+wsl -d Ubuntu-24.04 -- bash scripts/wsl-check.sh
+wsl -d Ubuntu-24.04 -- bash scripts/wsl-test.sh
+wsl -d Ubuntu-24.04 -- bash scripts/wsl-server.sh --bind 127.0.0.1:8080
+```
 
 A model is optional and off by default. `cargo build --workspace` compiles without one, and
 the demo scenarios — including the graceful-degradation one — need no weights:

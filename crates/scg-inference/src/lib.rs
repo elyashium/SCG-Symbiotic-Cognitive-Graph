@@ -407,7 +407,7 @@ pub(crate) fn clip_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod lib_tests {
     use super::*;
-    use scg_core::{Reasoner, Scorer, TextEmbedder};
+    use scg_core::{Reasoner, Scorer};
 
     #[test]
     fn an_unknown_backend_is_an_error_not_a_silent_stub() {

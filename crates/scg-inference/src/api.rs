@@ -97,7 +97,11 @@ impl ModelRuntime for ApiRuntime {
         // Host and model, no path and no credential. `host_only` is shared with the
         // plain-HTTP backend and tested in the default build, so this claim is not
         // resting on a feature flag most machines never compile.
-        format!("api:{}/{}", openai::host_only(&self.cfg.base_url), self.cfg.model)
+        format!(
+            "api:{}/{}",
+            openai::host_only(&self.cfg.base_url),
+            self.cfg.model
+        )
     }
 
     fn complete(&mut self, prompt: &Prompt, max_tokens: usize) -> Result<String, RuntimeError> {
@@ -184,7 +188,10 @@ mod tests {
         // a model problem.
         let c = ApiConfig::new("https://api.example.com/v1/");
         assert_eq!(c.base_url, "https://api.example.com/v1");
-        assert_eq!(c.temperature, 0.0, "sampling must stay deterministic by default");
+        assert_eq!(
+            c.temperature, 0.0,
+            "sampling must stay deterministic by default"
+        );
     }
 
     #[test]

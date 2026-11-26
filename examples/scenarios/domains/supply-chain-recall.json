@@ -1,0 +1,25 @@
+{
+  "domain": "supply-chain quality recall",
+  "purpose": "Trace a reported quality failure through shared warehousing, lots, and shipments.",
+  "mapping": {
+    "distributor": "User",
+    "warehouse": "Device",
+    "product lot": "Card",
+    "shipment": "Transaction",
+    "quality report": "ManualReport"
+  },
+  "ingest": {
+    "links": [
+      { "from": "distributor-17", "from_type": "User", "to": "warehouse-4", "to_type": "Device", "kind": "UsedDevice" },
+      { "from": "distributor-18", "from_type": "User", "to": "warehouse-4", "to_type": "Device", "kind": "UsedDevice" },
+      { "from": "distributor-17", "from_type": "User", "to": "lot-17", "to_type": "Card", "kind": "UsedCard" },
+      { "from": "distributor-18", "from_type": "User", "to": "lot-18", "to_type": "Card", "kind": "UsedCard" },
+      { "from": "distributor-17", "from_type": "User", "to": "shipment-17", "to_type": "Transaction", "kind": "Involved" },
+      { "from": "distributor-18", "from_type": "User", "to": "shipment-18", "to_type": "Transaction", "kind": "Involved" }
+    ],
+    "signals": [
+      { "node": "distributor-17", "kind": "ManualReport" }
+    ],
+    "settle": true
+  }
+}

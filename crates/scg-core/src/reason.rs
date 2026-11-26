@@ -41,6 +41,15 @@ pub const MAX_FRAGMENTS: usize = 6;
 /// Characters of any single fragment passed on.
 pub const MAX_FRAGMENT_CHARS: usize = 900;
 
+/// Output style requested by a task. JSON is used only for structured extraction;
+/// ordinary agent answers keep the concise prose contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningFormat {
+    #[default]
+    Prose,
+    Json,
+}
+
 /// One retrieved piece of stored text, with where it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextFragment {
@@ -71,6 +80,7 @@ impl ContextFragment {
 pub struct ReasoningTask {
     pub goal: String,
     pub context: Vec<ContextFragment>,
+    pub format: ReasoningFormat,
     /// Response budget. Bounded by the caller because this is on an agent's
     /// critical path and an unbounded answer is an unbounded wait.
     pub max_tokens: usize,
@@ -81,8 +91,14 @@ impl ReasoningTask {
         ReasoningTask {
             goal: goal.into(),
             context,
+            format: ReasoningFormat::Prose,
             max_tokens,
         }
+    }
+
+    pub fn structured_json(mut self) -> Self {
+        self.format = ReasoningFormat::Json;
+        self
     }
 
     /// Best-first, capped, and clipped.
@@ -160,6 +176,20 @@ pub trait Reasoner: Send + Sync + 'static {
     /// can be attributed to the thing that produced it.
     fn name(&self) -> String;
 
+    /// Whether this backend can synthesize sub-questions (`SUBQ:` lines).
+    /// Extractive backends quote text rather than planning, so spending a call on
+    /// decomposition only discards the quote.
+    fn supports_planning(&self) -> bool {
+        true
+    }
+
+    /// Whether the backend can synthesize structured suggestions from supplied
+    /// context. Extractive and failure-only reasoners override this to avoid spending
+    /// a request that cannot produce structured output.
+    fn supports_generation(&self) -> bool {
+        true
+    }
+
     async fn reason(&self, task: &ReasoningTask) -> ReasoningOutcome;
 }
 
@@ -205,6 +235,14 @@ impl Reasoner for ExtractiveReasoner {
         "extractive-no-model".to_string()
     }
 
+    fn supports_planning(&self) -> bool {
+        false
+    }
+
+    fn supports_generation(&self) -> bool {
+        false
+    }
+
     async fn reason(&self, task: &ReasoningTask) -> ReasoningOutcome {
         let ranked = task.prepared();
         let used: Vec<&ContextFragment> = ranked.iter().take(self.fragments).collect();
@@ -221,8 +259,10 @@ impl Reasoner for ExtractiveReasoner {
         }
 
         let mut text = String::with_capacity(1024);
-        text.push_str("No model is configured, so this is the stored text that matched, \
-                       quoted verbatim and ranked — not a generated answer.\n");
+        text.push_str(
+            "No model is configured, so this is the stored text that matched, \
+                       quoted verbatim and ranked — not a generated answer.\n",
+        );
         for (i, f) in used.iter().enumerate() {
             text.push_str(&format!(
                 "\n[{}] {} (match {:.2})\n{}\n",
@@ -257,6 +297,10 @@ impl AlwaysReviewReasoner {
 impl Reasoner for AlwaysReviewReasoner {
     fn name(&self) -> String {
         "always-review-no-model".to_string()
+    }
+
+    fn supports_generation(&self) -> bool {
+        false
     }
 
     async fn reason(&self, _task: &ReasoningTask) -> ReasoningOutcome {
@@ -339,7 +383,11 @@ mod tests {
         let out = r
             .reason(&task(
                 "what is a mailbox",
-                &[("docs/architecture.md#2", "Nodes talk through mailboxes.", 0.8)],
+                &[(
+                    "docs/architecture.md#2",
+                    "Nodes talk through mailboxes.",
+                    0.8,
+                )],
             ))
             .await;
         match &out {

@@ -11,7 +11,7 @@ use crate::event::{Message, ObservabilityEvent};
 use crate::types::{ChunkQuery, EntityType, NodeId, NodeSnapshot, RetrievedChunk};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 

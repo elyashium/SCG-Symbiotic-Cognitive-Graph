@@ -158,25 +158,27 @@ async fn main() -> anyhow::Result<()> {
     // Every backend is built before the engine starts, so a bad spec is one error here
     // rather than one refusal per chunk of a document that then looks ingested.
     let scorer = build_scorer(&args.scorer, args.workers)?;
-    let reasoner = scg_inference::reasoner_from_spec(&args.reasoner, args.workers).map_err(|e| {
-        anyhow::anyhow!(
-            "could not build reasoner `{}`: {e}\n\
+    let reasoner =
+        scg_inference::reasoner_from_spec(&args.reasoner, args.workers).map_err(|e| {
+            anyhow::anyhow!(
+                "could not build reasoner `{}`: {e}\n\
              available: extractive, review, ollama[:<model>], http://<host>:<port>/<base>, \
              stub, malformed",
-            args.reasoner
-        )
-    })?;
+                args.reasoner
+            )
+        })?;
     // This one reaches the network before returning: an unreachable server or an
     // unpulled model is an error at startup, and it is where the vector width is
     // learned. That has to happen before the first write — a corpus half of one width
     // and half of another is not a corpus, and the symptom is silence.
-    let embedder = scg_inference::embedder_from_spec(&args.embedder, args.workers).map_err(|e| {
-        anyhow::anyhow!(
-            "could not build embedder `{}`: {e}\n\
+    let embedder =
+        scg_inference::embedder_from_spec(&args.embedder, args.workers).map_err(|e| {
+            anyhow::anyhow!(
+                "could not build embedder `{}`: {e}\n\
              available: hash[:<dim>], ollama[:<model>], http://<host>:<port>/<route>[#<model>]",
-            args.embedder
-        )
-    })?;
+                args.embedder
+            )
+        })?;
 
     let scorer_name = exec::scorer_label(&args.scorer, &scorer);
 
@@ -206,8 +208,7 @@ async fn main() -> anyhow::Result<()> {
             "scg — scorer {scorer_name}, reasoner {reasoner_name}, embedder {embedder_name} \
              ({dim} floats)"
         );
-        if args.reasoner.trim().is_empty()
-            || matches!(args.reasoner.trim(), "extractive" | "none")
+        if args.reasoner.trim().is_empty() || matches!(args.reasoner.trim(), "extractive" | "none")
         {
             // Said plainly and once. An extractive answer is quoted source text, and
             // reading it as a model's answer is the single most likely way to

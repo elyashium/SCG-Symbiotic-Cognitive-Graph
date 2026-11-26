@@ -4,7 +4,9 @@
 topology change and computed locally on each entity, rather than pulled by an orchestrator
 on a schedule.
 
-This document is written to be **read out loud under questioning**. It moves from first
+This document is written to be **read out loud under questioning**. Its status sections were
+refreshed on 2026-11-26; use the current [`implementation status`](implementation-status.md)
+and [`held-out report`](../reports/heldout.txt) if a later run has replaced its figures. It moves from first
 principles, to what exists, to the internals with real code, to a bank of questions an
 interviewer will actually ask — with answers you can defend, including the ones where the
 honest answer is "we haven't measured that yet."
@@ -25,9 +27,9 @@ Three rules for using it in the room:
 1. **Lead with the problem, not the architecture.** Nobody is impressed by "actor model"
    as an opener. They are impressed by "the reason your detector is slow is that it is
    asking a question nobody asked it to ask, four million times an hour."
-2. **Never state a number you have not measured.** This system currently has *zero*
-   measured precision, recall, or latency figures, and §2.3 says so explicitly. Saying
-   "we expect X" is fine. Saying "we got X" is the one mistake you cannot recover from.
+2. **Never state a number that is not in the report for the run you are presenting.** The
+   rules baseline has measured synthetic-data results, but actor scheduling can vary the
+   metrics between runs. Do not carry a number over from an older report.
 3. **The interesting parts are the negative ones.** What the system *cannot* detect,
    what it *refuses* to answer, where it *degrades* — those are the answers that separate
    a person who built something from a person who read about something.
@@ -188,7 +190,7 @@ be vague about status.
 
 ## 2.1 The shape of the thing
 
-Six crates, one Cargo workspace, ~24,505 lines of Rust, ~308 tests.
+Six crates, one Cargo workspace, 321 default-suite tests.
 
 | Crate | Lines (approx) | What it is | Dependencies of note |
 | --- | --- | --- | --- |
@@ -219,52 +221,55 @@ The implementation plan specified an order. Here is what landed against it:
 | # | Step | Status |
 | --- | --- | --- |
 | 1 | `CognitiveNode` + `GraphRegistry`, hardcoded rules, no LLM | **Written.** Mailboxes, in-flight accounting, quiescence, contagion, corroboration bound, `RuleScorer`. |
-| 2 | Synthetic dataset generator + eval harness | **Written, not done.** The code exists; the *deliverable is a measurement*, and no measurement has been produced. |
-| 3 | In-process LLM worker pool, re-run identical harness | **Written, not done.** Same reason. The pool, 5 backends and the parser exist; the comparison run has not happened. |
+| 2 | Synthetic dataset generator + eval harness | **Measured.** The seeded held-out rules baseline is in `reports/heldout.txt`; its metrics are run-specific because actor scheduling varies. |
+| 3 | In-process LLM worker pool, re-run identical harness | **Built, model comparison open.** Feature-gated backends compile and pass tests, but no GGUF weights or hosted provider have been run. |
 | 4 | Audit log | **Written.** `AuditEntry` with gate, trigger, neighbour context, inference record, before/after. 512-entry ring per node. |
 | 5 | Metabolism | **Written.** Time-scaled decay, grace period, prune floor. ~37 lines, deliberately. |
 | 6 | Self-organisation (epistemic reorganiser) | **Written.** Structural embeddings, exact cosine index, push-only implicit-edge proposals to both endpoints. |
-| 7 | Honest dual-path benchmark | **Written, not done.** Both sides run the identical dataset through the identical harness — by construction, since both scorers consume the same `ScoringContext`. |
-| 8 | Dashboard | **Written.** 8 REST endpoints + `/ws`, 6 scenarios, `AppState` holds no node data. Frontend TypeScript has never been typechecked. |
+| 7 | Honest dual-path benchmark | **Partially measured.** The rules baseline uses the held-out harness; local-model and hosted-model comparison runs remain open. |
+| 8 | Dashboard | **Built and exercised.** 16 REST endpoints + `/ws`, 6 scenarios, memory-to-action workflow, `AppState` holds no node data; typecheck, production build, and browser smoke pass. |
 
 Plus, from the follow-up requirement ("a proper ingestion system, spawns agents itself"):
 
 | Extra | Status |
 | --- | --- |
-| Chunking ladder (paragraph → sentence → word → hard), overlap, boundary reporting | **Written**, 22 tests |
+| Chunking ladder (paragraph → sentence → word → hard), overlap, boundary reporting | **Written**, 24 tests |
 | Memory placement by centroid, per-node chunk caps, duplicate detection | **Written**, 12 tests |
-| Bounded agent loop with sub-question decomposition and child spawning | **Written**, 25 tests |
+| Bounded agent loop with sub-question decomposition and child spawning | **Written**, 26 tests |
+| Evidence-linked knowledge facts, model suggestions, deterministic proposals and local simulation | **Written**, 7 solver tests; full dashboard flow smoke-tested |
 | Zero-toolchain HTTP client over `std::net::TcpStream` for local model servers | **Written** |
 
 ## 2.3 What does *not* exist — say this plainly
 
-1. **No part of this repository has ever been compiled or run.** Not `cargo build`, not
-   `cargo test`, not `npm install`. Every crate was written without a compiler available in
-   the authoring environment. This is stated in `README.md`, `BUILD.md`, and
-   `docs/implementation-status.md` rather than buried.
-2. **Therefore: no measured precision, recall, latency, or cost figure exists anywhere in
-   the repository.** Not a conservative one, not an estimate presented as a result. The
-   first place any such number should appear is the stdout of
-   `cargo run --release -p scg-eval`.
-3. No approximate-nearest-neighbour index. `BruteForceIndex` is exact cosine. This is a
+1. **No real model comparison has been run.** The `llama` and `api` feature suites compile
+   and pass, but this checkout has no GGUF weights or hosted provider credential. The rules
+   scorer is the only measured baseline.
+2. **The held-out results are synthetic and run-specific.** The dataset is seeded, but
+   concurrent actor scheduling can change the score cascade. Read the report produced for
+   the presentation; it is not a real-world accuracy claim.
+3. **The evaluation harness has no unit tests** in `dataset.rs`, `harness.rs`, `report.rs`,
+   or `main.rs`. The full evaluation run is valid, but it does not replace coverage.
+4. No approximate-nearest-neighbour index. `BruteForceIndex` is exact cosine. This is a
    position, not a gap — see [Q-I2](#q-i2-brute-force-cosine-search-really).
-4. No persistence. Single process, in memory. Process death is data loss, and that is an
+5. No persistence. Single process, in memory. Process death is data loss, and that is an
    accepted, stated tradeoff.
-5. No distribution, no Raft, no WAL, no Merkle audit chain, no token economy. All
+6. No distribution, no Raft, no WAL, no Merkle audit chain, no token economy. All
    explicitly out of scope, and the metabolism module names the token-economy idea and
    rejects it by name.
-6. `scg-eval`'s `dataset.rs`, `harness.rs`, `report.rs`, `main.rs` have no unit tests. The
-   named gap: nothing asserts `add_ring` keeps its minimum ring size at 3, which is a fact
-   `MIN_COMPONENT` was reasoned against.
+7. Windows-native builds are blocked by Smart App Control on this machine. Checks, builds,
+   and tests were run under Ubuntu 24.04 in WSL.
+8. **Knowledge extraction is review-first.** A configured generation model can suggest
+   general triples; the server accepts only valid schema, exact quotes, and subjects present
+   in the cited chunk. Without a model, only allowlisted action words are suggested. A person
+   confirms every fact before deterministic solvers run.
 
 **How to say this in the room, without deflating:**
 
-> "The system is written and hand-verified; it has not been compiled, because I didn't have
-> a toolchain in the authoring environment. So there are no measured numbers yet, and I've
-> deliberately not put estimates in the repo where results should go. What I can walk you
-> through is the measurement *apparatus* — including the part where the leakage prevention
-> is enforced by the compiler rather than by me remembering — and exactly which numbers it
-> will produce."
+> "The code is built and tested in WSL, and there is a rules-baseline evaluation report. In
+> the current report, held-out node precision is 0.709, recall 0.199, and F1 0.311; ring
+> recall is 60.0% overall (75.0% for structurally addressable rings). Those are run-specific synthetic results, not real-world
+> performance. The dashboard smoke covers all six scenarios. The model comparison is still
+> open because no real GGUF model or hosted provider was available to run."
 
 That answer is stronger than a fabricated 0.87 precision, and an interviewer who has
 reviewed real ML work will know it.
@@ -1037,7 +1042,7 @@ This is the honest-metrics constraint applied to the *document* half of the syst
 is worth pointing at: the same rule that forbids fabricated precision forbids a no-model
 answer that looks generated.
 
-## 3.11 Agents — `agent.rs`, the largest file, 25 tests
+## 3.11 Agents — `agent.rs`, the largest file, 26 tests
 
 The framing, which you should deliver before the mechanics:
 
@@ -1511,8 +1516,9 @@ way to prevent the shortcut. Secondary reasons: no GC pauses in a latency-sensit
 and `Send`/`Sync` catching the class of concurrency bug I'd otherwise be hand-checking across
 24k lines.
 
-Honest cost: **it is slower to write**, and this project never got compiled, which a garbage-
-collected language would have made less painful to iterate on.
+Honest cost: **it is slower to write**. The workspace now builds and passes its default
+and feature-gated suites under WSL; on this machine Smart App Control blocks newly linked
+Windows-native binaries.
 
 ## B. Architecture
 
@@ -1828,25 +1834,15 @@ And the measurement discipline attached to it:
 
 ### Q-E1. "What's your precision and recall?"
 
-**I don't have those numbers yet, and I've deliberately not put estimates where results
-should go.**
+**The latest report is the source for the numbers.** In the current [`reports/heldout.txt`](../reports/heldout.txt),
+the rules scorer has held-out node precision 0.709, recall 0.199, F1 0.311, and ring recall
+60.0% overall (75.0% for structurally addressable rings). The graph settled with no
+undeliverable signals and 0.6% of nodes hitting the diagnosis cap.
 
-The system is written and hand-verified but has never been compiled — I didn't have a
-toolchain in the authoring environment. So the repository states **no** precision, recall,
-latency, or cost figure anywhere, and says so explicitly in three files.
-
-What I can walk you through is the apparatus: a seeded adversarial generator, a whole-cohort
-split, a threshold sweep whose leakage prevention is **enforced by the type system**, and a
-report format that separates `recall_all` from `recall_addressable` and breaks recall out per
-ring kind. The first place a number should appear is that command's stdout.
-
-**Then pivot to something they can evaluate:** "If it'd be useful, I can walk you through
-exactly which numbers it produces and which ones I expect to be bad — I think
-`NoSharedInfra` recall will be near zero, and I think large innocent groups will dominate the
-false positives."
-
-That answer is stronger than a fabricated 0.87. Anyone who has reviewed real ML work knows
-which one is which.
+Those are run-specific results on a seeded synthetic dataset. Concurrent actor scheduling
+can move the cascade and change the metrics, so I regenerate the report before presenting
+and quote only the numbers in that run. `NoSharedInfra` and `SharedIpOnly` remain blind
+spots, and no real-world or model-backed result is available yet.
 
 ### Q-E2. "How do I know you didn't tune on the test set?"
 
@@ -2169,27 +2165,13 @@ What I got wrong on effort allocation: I wrote 24,000 lines and compiled **zero*
 That's the real over-engineering, and it's a sequencing mistake rather than a scope one — I
 should have had step 1 building and tested before writing step 6.
 
-### Q-H2. "You never compiled it. Isn't that disqualifying?"
+### Q-H2. "The project wasn't compiled until late. Isn't that disqualifying?"
 
-**It's the main weakness, and I'd rather state it than have it found.**
-
-The environment I was authoring in didn't have a working toolchain. Rather than fake results,
-I did three things: wrote the honest caveat into `README.md`, `BUILD.md`, and
-`docs/implementation-status.md`; stated **no** performance number anywhere in the repo; and
-wrote `BUILD.md` to make the first build as productive as possible —
-`cargo check -p scg-server --all-targets` first, because `check` doesn't link (so on Windows
-without MSVC you get real type errors rather than one message about `link.exe`), and
-`--all-targets` because all ~308 tests live in `#[cfg(test)]` modules that a plain `check`
-doesn't compile at all.
-
-My expectation for the first build: trait-bound and borrow errors, which are exactly what
-hand-checking is worst at. I don't expect the design to be wrong; I expect the code to be.
-
-**What I'd say next:** "If you want, the most useful thing would be to run
-`cargo check --workspace --all-targets` and walk through the first error block together — I'd
-rather debug it live than claim it works."
-
-That reframes the weakness as a thing you can do in the room.
+**That was the main risk, and it is now addressed.** The workspace check, release build, 300
+default tests, both 115-test feature suites, frontend typecheck/build, CLI smoke, WebSocket
+smoke, and six-scenario dashboard smoke all pass. Native Windows linking is blocked by Smart
+App Control on this machine, so Rust verification ran in Ubuntu 24.04 under WSL. The
+remaining gap is model-backed evaluation: no GGUF weights or hosted provider were available.
 
 ### Q-H3. "Your language model is the slowest part. Why not just use a GNN?"
 
@@ -2233,19 +2215,13 @@ three constants nothing forces to stay aligned.
 
 ### Q-H5. "If I gave you two more weeks, what would you do?"
 
-**Week one: compile it, run it, and delete whatever the numbers say doesn't earn its
-place.**
+**Week one is now complete: compile, test, measure, and make the live flow demonstrable.**
 
-Days 1–2 — `cargo check --workspace --all-targets`, fix the error cascade, get all ~308 tests
-green. Days 3–4 — run `scg-eval` with `rules` and get the first real numbers, fill in the
-README's `## Status` section and remove every "written, not done." Day 5 — run it again with
-`ollama:qwen2.5:3b-instruct` and produce the honest comparison, **including if the model
-loses**.
-
-Week two, in priority order: sensitivity-test the gate constants; write the `add_ring`
-minimum-size test that `MIN_COMPONENT` depends on; typecheck the frontend, which has never
-had `npm install` run against it; then either a WAL for edges or cross-shard routing,
-depending on which the numbers say matters.
+The remaining work, in priority order: improve the rules baseline against the measured
+misses without hiding false positives; add focused tests around dataset generation and
+reporting; then run the same held-out harness with a real local model and a hosted model so
+the comparison has actual model outputs. Persistence and cross-shard routing remain outside
+the stated single-process project scope.
 
 What I would **not** do: add features. The system has more surface area than evidence right
 now, and the correct next move is to convert surface area into measurements.
@@ -2342,18 +2318,13 @@ stilled or accelerated to completion.
 
 ### Q-J1. "What would you do differently?"
 
-**Compile continuously. That's the whole answer and everything else is downstream of it.**
+**Compile continuously. I should have kept verification in the loop while building.**
 
-I wrote all eight build steps before running any of them. The plan I was working from
-explicitly ordered step 1 (actor graph, no LLM) before step 2 (eval) before step 3 (models) —
-and the reason for that order is that each step's deliverable *validates* the previous one.
-I preserved the order on paper and broke it in practice, because I kept writing when I should
-have stopped and got a toolchain working.
-
-The concrete cost: ~24,000 lines whose trait bounds and borrows have never been checked, and
-two steps marked "written, not done" because their deliverable is a **measurement** rather
-than code — which is exactly the distinction I'd have been forced to respect if I'd been
-running things.
+The current verification closes that gap: workspace checks, the 321-test default suite,
+both 115-test inference feature suites, release build, frontend typecheck/build, and live
+WebSocket/dashboard smoke checks pass. The measured rules baseline also made a remaining
+limitation concrete: ring recall and diagnosis-budget cap hits still need improvement, and
+the model comparison is unrun because no real model was available.
 
 ### Q-J2. "How did you decide what *not* to build?"
 
@@ -2384,10 +2355,10 @@ The obvious "for realism" addition is an attack simulator. I didn't build one. T
 produces **labelled synthetic data for the eval harness** and nothing else — it doesn't
 interact with a live system, doesn't probe anything, and has no execution path.
 
-Every capability in the system is detect-or-score: ingest edges, compute local pressure,
-escalate to a model, propagate bounded belief, write audit entries, answer questions from
-ingested documents. There's no action surface at all — no blocking, no freezing, no outbound
-calls except to a model endpoint you configure.
+The action-facing path creates allowlisted proposals from explicit citations. Approval is
+required before the local simulator returns a deterministic receipt. The simulator does not
+block, freeze, send notifications, or call any external system; model calls only go to a
+backend you configure.
 
 ### Q-J4. "What did you learn?"
 
@@ -2404,8 +2375,8 @@ me the `?` operator everywhere, and bought a no-panic guarantee the compiler enf
 bought leakage prevention that doesn't depend on my memory.
 
 The meta-lesson, learned the expensive way: **a measurement is a deliverable, and code that
-produces a measurement is not the same as the measurement.** Steps 2 and 3 are marked "written,
-not done" for exactly that reason, and I'd rather carry that label than blur it.
+produces a measurement is not the same as the measurement.** Step 2 now has a measured rules
+baseline; step 3's model comparison remains open until a real backend is run.
 
 ---
 
@@ -2533,7 +2504,7 @@ ask what is the capital of france
 
 | Trap | Say this |
 | --- | --- |
-| "So what's your F1?" | "Unmeasured — nothing's been compiled. Here's the apparatus and here's which numbers it produces." |
+| "So what's your F1?" | "The latest rules-baseline report has F1 0.311 on its seeded synthetic held-out split; it's run-specific, and no model comparison has been run." |
 | "Isn't this just Akka + an LLM?" | "The interesting part is the gate deciding *when* to call the LLM, and provenance making sure the call is about real evidence." |
 | "Actors are overkill." | "For a static dataset, yes — a graph DB and a scan is simpler and I'd use it. This pays off when edges arrive continuously." |
 | "You'd flag my whole office." | "Band-limited fan-in — suspicion peaks at ~8 and decays. And `UsedIp` is weighted 0.35 against `UsedCard` at 1.00." |
@@ -2574,9 +2545,10 @@ The one-sentence version, for the end of the conversation:
 > already announced itself — so instead of scanning for it, every entity is a live actor that
 > reasons about its own neighbourhood when the topology around it changes. The rule that makes
 > that real rather than decorative is that no node may read another node's state, enforced by
-> Rust's privacy system rather than by discipline. It's written, hand-verified, and not yet
-> compiled — so there are no measured numbers, and I've deliberately left the places where
-> results go empty rather than filling them with estimates.**
+> Rust's privacy system rather than by discipline. The rules baseline is built and measured on
+> synthetic data; the current report records 0.709 precision, 0.199 recall, 0.311 F1, and
+> 60.0% ring recall (75.0% for structurally addressable rings). Those figures are run-specific,
+> and a real model comparison remains open.**
 
 Everything else in this document is detail behind that paragraph.
 

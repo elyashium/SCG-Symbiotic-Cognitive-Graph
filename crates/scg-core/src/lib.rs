@@ -45,6 +45,7 @@ pub mod embed;
 pub mod epistemic;
 pub mod event;
 pub mod graph;
+pub mod knowledge;
 pub mod memory;
 pub mod metabolism;
 pub mod node;
@@ -62,10 +63,15 @@ pub use embed::{Embedding, HashingEmbedder, TextEmbedder, DEFAULT_EMBED_DIM};
 pub use epistemic::{BruteForceIndex, VectorIndex};
 pub use event::{Event, Message, ObservabilityEvent};
 pub use graph::{Engine, Graph};
+pub use knowledge::{
+    extract_action_candidates, ActionCandidate, ActionExecutor, ActionProposal, ActionReceipt,
+    ActionStatus, FactEvidence, KnowledgeError, KnowledgeFact, KnowledgeFactCandidate,
+    KnowledgeFactInput, KnowledgeLedger, SimulationActionExecutor,
+};
 pub use memory::{MemoryIndex, MemoryStats, Placement};
 pub use reason::{
-    AlwaysReviewReasoner, ContextFragment, ExtractiveReasoner, Reasoner, ReasoningOutcome,
-    ReasoningTask, MAX_FRAGMENTS,
+    AlwaysReviewReasoner, ContextFragment, ExtractiveReasoner, Reasoner, ReasoningFormat,
+    ReasoningOutcome, ReasoningTask, MAX_FRAGMENTS,
 };
 pub use registry::{GraphRegistry, QuiesceResult, RegistryStats};
 pub use scorer::{
